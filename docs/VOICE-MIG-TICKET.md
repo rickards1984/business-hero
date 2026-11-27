@@ -8,7 +8,7 @@
 **Security & data risk** **AMBER.** No data model change, but the receptionist answers real customer calls live, and transcription runs inside those calls: a wrong session field can break a live call (the NS-A2 precedent, 2 Oct 2026, where every session closed with `beta_api_shape_disabled`).
 **Builder** Codex. **Reviewer** Claude Code.
 **Branch** `ticket/VOICE-MIG` (worktree `~/dev/bh2-VOICE-MIG`).
-**Budget band** M (half day). **Max repair cycles** 3, then escalate.
+**Budget band** L (1–2 days; was M before Step 0). **Max repair cycles** 3, then escalate.
 
 ## What uses the retiring models today (checked on f3fda20)
 
@@ -29,6 +29,27 @@ Costs: `profit_guard.TTS_PENCE_PER_1K_CHARS_BY_MODEL` prices only the three reti
 
 If any of these can't be confirmed from OpenAI's documentation, **stop and escalate** (AGENTS.md §8). Don't guess model names or session fields.
 
+### Step 0 findings (read by Claude Code, 27 Nov 2026)
+
+Sources: [deprecations](https://developers.openai.com/api/docs/deprecations), [text to speech](https://developers.openai.com/api/docs/guides/text-to-speech), [speech to text](https://developers.openai.com/api/docs/guides/speech-to-text), [realtime](https://developers.openai.com/api/docs/guides/realtime), [realtime transcription](https://developers.openai.com/api/docs/guides/realtime-transcription), [realtime conversations](https://developers.openai.com/api/docs/guides/realtime-conversations), [realtime client events reference](https://developers.openai.com/api/reference/resources/realtime/client-events), [pricing](https://developers.openai.com/api/docs/pricing).
+
+- **Retirements:** `tts-1`, `tts-1-hd`, `gpt-4o-mini-tts` (all snapshots) on 6 Jan 2027, replacement **`gpt-realtime-2.1-mini` via the Realtime API**. `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe` (+ `-2025-12-15`), `gpt-4o-transcribe-diarize` on 26 Feb 2027, replacement `gpt-live-transcribe` or `gpt-transcribe`. Also `gpt-realtime` and `gpt-realtime-2025-08-28` on **20 Jan 2027** (replacement `gpt-realtime-2.1`); our `gpt-realtime-2` isn't listed.
+- **TTS has no like-for-like:** the guide says `gpt-realtime-2.1-mini` "isn't a supported model for `/v1/audio/speech`". It's reached over the Realtime API (WebSocket/WebRTC) only; no HTTP route returning its audio is documented. Text in → audio out is a session with `output_modalities: ["audio"]`, a `conversation.item.create` user `input_text` item, and `response.create`; audio arrives as `response.output_audio.delta` (base64). The out-of-band form (`response.conversation: "none"`) appeared only in a summarised part of the guide: **verify before relying on it**.
+- **Realtime output formats:** `audio/pcm` (24 kHz only), `audio/pcmu`, `audio/pcma`. **No MP3.**
+- **Realtime voices:** alloy, ash, ballad, coral, echo, sage, shimmer, verse, marin, cedar. **fable, onyx and nova are not available** (today's `/v1/tts` default is nova). The session `instructions` field can steer accent and tone.
+- **Transcription in a conversation session:** `session.audio.input.transcription.model` accepts (enum) `whisper-1`, `gpt-transcribe`, `gpt-live-transcribe`, `gpt-4o-mini-transcribe`, `gpt-4o-mini-transcribe-2025-12-15`, `gpt-4o-transcribe`, `gpt-4o-transcribe-diarize`, `gpt-realtime-whisper`. The docs state a `turn_detection: null` rule for `gpt-live-transcribe` and `gpt-realtime-whisper` in *transcription* sessions, and say nothing for conversation sessions. Our sessions use server VAD for turn-taking. The guide recommends `gpt-transcribe` "when you need transcription after a committed audio turn", which is our case.
+- **Prices:** `gpt-transcribe` $0.0045/min; `gpt-live-transcribe` $0.017/min; `gpt-realtime-2.1-mini` audio $10 in / $20 out per 1M tokens, text $0.60 in (from the TTS guide's mini-tts row; confirm the 2.1-mini text rate on the pricing page when adding it).
+
+### What the findings decide
+
+1. **Transcription:** default `transcribe` to **`gpt-transcribe`**: it's documented for transcribing committed turns, which is what server VAD gives us, and it's the cheaper of the two. Don't use `gpt-live-transcribe` in VAD sessions without a staging call proving it works.
+2. **Text to speech:** a new small module (`services/speech.py`) that opens a short Realtime WebSocket session with `gpt-realtime-2.1-mini` (GA shape, as `realtime_voice.py` uses), with `output_modalities: ["audio"]`, `audio/pcm` 24 kHz output, the chosen voice and optional `instructions`, sends the text and collects `response.output_audio.delta` until `response.done`, with a 30-second timeout. The **instructions tell the model to read the text exactly as given**, not to answer it (it's a conversational model). The tests check the request sequence, and a test proves a text that looks like a question ("What's 2+2?") is passed through as text to read.
+3. **Format:** wrap the PCM as **WAV** on the server (standard library `wave`, no new dependency) and return `{"audio": base64, "format": "wav"}`. Every frontend caller of `/v1/tts` must play the `format` it's given (check and update them; today they may assume MP3).
+4. **Voices:** a fixed mapping for the three that don't exist: `nova → shimmer` (Aria's realtime voice is already `shimmer`, `ARIA_REALTIME_VOICE`), `onyx → cedar`, `fable → ballad`. Valid voices pass through; anything else falls to `shimmer`.
+5. **Voice previews:** the same module, with the receptionist's preset voice and accent as `instructions`. **Voices the receptionist uses on calls must exist in realtime** (they already do, since calls use `gpt-realtime-2`), so previews now sound like the real calls.
+6. **Retirement table:** add `gpt-4o-transcribe`, `gpt-4o-mini-transcribe` (+ snapshot), `gpt-4o-transcribe-diarize` (26 Feb 2027) and `gpt-realtime`, `gpt-realtime-2025-08-28` (20 Jan 2027), so none can be chosen after their date.
+7. **Budget band** is now **L** (a new Realtime client for speech, not a model rename).
+
 ## What it does
 
 1. **Transcription (`transcribe`):** default to the confirmed replacement; `compatible` lists it (and keeps `whisper-1` only until its date, which the `RETIRING` table already enforces). Both realtime session builders keep the GA shape exactly, changing only the model name.
@@ -42,7 +63,7 @@ If any of these can't be confirmed from OpenAI's documentation, **stop and escal
 ## Acceptance criteria
 
 - [ ] On and after 6 Jan 2027 (tests on a fixed date), `speak` and `voice_preview` never send `tts-1`, `tts-1-hd` or `gpt-4o-mini-tts`; on and after 26 Feb 2027, `transcribe` never sends `whisper-1`, whatever is saved on the admin page or set by environment variable.
-- [ ] `/v1/tts` returns the same JSON shape and MP3 audio; every voice in today's list produces audio.
+- [ ] `/v1/tts` returns `{"audio", "format"}` with WAV audio, every caller plays it, and every voice in today's list produces audio (nova, onyx and fable through the mapping).
 - [ ] The receptionist's and Aria's realtime `session.update` payloads are byte-for-byte the GA shape they are today, except for the transcription model name (a snapshot test).
 - [ ] Voice previews work for every preset in `ReceptionistTab.tsx` and the onboarding wizard.
 - [ ] Every new model has a price; no speech call is uncosted.
