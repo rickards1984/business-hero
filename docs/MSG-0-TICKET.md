@@ -1,6 +1,6 @@
-# MSG-0: streaming replies in the AI router (v2)
+# MSG-0: streaming replies in the AI router (v3)
 
-**ID** MSG-0 (design: `docs/MSG-1-DESIGN.md` §5.4, §11). v2 answers Codex packet review 1 (`audits/MSG-0-CODEX-PACKET-REVIEW-1.md`); §8 maps each finding.
+**ID** MSG-0 (design: `docs/MSG-1-DESIGN.md` §5.4, §11). v2 answered Codex packet review 1; v3 answers packet review 2 (`audits/MSG-0-CODEX-PACKET-REVIEW-{1,2}.md`); §8 maps each finding.
 **Goal** One chat round can stream its reply as it's written, from any provider in the chain, with exactly today's failover, costing and safety, so MSG-1's messenger can show replies word by word.
 **North Star** **P7, the model router:** every model call goes through the one routing layer; streaming is added there, not beside it.
 **Scope change from v1:** **prompt caching is moved to its own ticket, MSG-0b** (review 1 findings 1, 3, 4, 8 show it needs its own costing contract across `ai_router`, `ai_chat` and `ai_text`). MSG-0 doesn't touch cached-token accounting, request caching or `ai_text`.
@@ -66,8 +66,8 @@ A reply's tool calls are returned only if **all** hold; otherwise the attempt is
 | Stalled read (timeout) | yes, worst | yes | yes | yes | settled once | `attempt_failed` |
 | Tool call incomplete or malformed (§3.1) | yes, final usage if final else worst | per §3.2 | yes | yes | settled once | `attempt_failed` |
 | `Truncated` with tool calls | yes | per §3.2 | **no** | yes | settled once | `attempt_failed` |
-| Text-only truncated | yes, final | no | no | no | settled once | reply, `truncated=True` |
-| Success | yes, final | no | no | no | settled once | reply |
+| Text-only truncated | yes: final usage if complete, else worst | no / yes (§3.2) | no | no | settled once | reply, `truncated=True` (kept, no fallback) |
+| Success | yes: final usage if complete, else worst | no / yes (§3.2) | no | no | settled once | reply (kept, no fallback) |
 | Cancel at any point (incl. before the first chunk, between providers, just before return) | yes if a request was sent, worst | yes | **no** | **no** | settled once | `Cancelled` |
 | Ledger write fails | false | — | as row | as row | settled with `recorded=False` | as row |
 | All providers fail | each as above | | | — | each settled | `AllProvidersFailed` |
@@ -77,9 +77,10 @@ A failure after streaming began is **never** treated as a `Rejected` (unbilled) 
 ## 5 · Cancellation
 
 - `cancel` is a `threading.Event`. Precedence: once set, nothing else happens except recording and settlement.
-- A small watcher closes the provider stream when `cancel` is set (OpenAI stream `.close()`, httpx response `.close()`), so a blocked read returns promptly: cancel takes effect within **1 second** (tested with a stalled mock stream).
-- Close failures are swallowed and logged; recording and settlement are in `finally` blocks, so every started attempt settles once.
-- An async caller whose task is cancelled must set `cancel` (the `queue_events` helper documents and tests this); the worker then stops as above.
+- **The guarantee is about the caller, not the socket.** Within 1 second of `cancel` being set, the caller is released: `queue_events` stops delivering events and the awaiting coroutine gets `Cancelled`. That holds whether the attempt is connecting, sending, waiting for headers or blocked in a read.
+- **The worker stops as soon as the transport lets it:** a watcher closes the stream or response when one exists (OpenAI stream `.close()`, httpx response `.close()`); if there is none yet (connecting, waiting for headers) or closing fails or doesn't unblock the read, the worker ends at the latest when the attempt's own timeouts expire (connect 10 s, each read 20 s). It then makes no further request, emits no further events (they're dropped), and **never** falls back to another provider.
+- Recording and settlement are in `finally` blocks, so every attempt that sent a request settles exactly once, however the worker ends; close failures are logged.
+- Tests: cancel before headers (caller released ≤ 1 s, worker ends by the timeout, settled once); cancel during a stalled read with a `.close()` that raises and one that doesn't unblock; the watcher and worker threads have both ended at the end of each test.
 
 ## 6 · Acceptance criteria
 
@@ -116,6 +117,13 @@ A failure after streaming began is **never** treated as a `Rejected` (unbilled) 
 | 8 Caching vs existing tests and JSON callers | MSG-0b; MSG-0 leaves request bodies and `test_ai_chat.py` unchanged |
 | 9 Event contract | §2: attempt ids, `attempt_start`/`attempt_failed`/`done`, mapping to the design's `tool_call_complete`/`error` in MSG-1, concatenation only for the successful attempt; non-goals assign durable work to MSG-1 |
 | 10 Traceability | §1 file:line evidence; P7; design §5.4 |
+
+### Codex packet review 2
+
+| Finding | Answer |
+|---|---|
+| 1 Cancel before a stream exists | §5: the 1-second bound is the caller's release; the worker ends by the attempt's timeouts at worst, never falls back, settles once; tests for before-headers and failing/ineffective close |
+| 2 Missing usage on a completed reply | §4: success and text-only truncation bill final usage if complete, else worst (estimated), and keep the reply |
 
 ## Completion evidence (filled in by the builder)
 
