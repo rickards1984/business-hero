@@ -57,13 +57,13 @@ def test_no_text_job_defaults_to_a_model_that_is_retiring():
 def test_the_speech_jobs_retiring_in_the_new_year_are_known():
     """Codex HK-3 review 1, finding 5: tts-1, tts-1-hd and gpt-4o-mini-tts on
     6 Jan 2027, whisper-1 on 26 Feb 2027. Their replacements use other APIs,
-    so they're a migration of their own (VOICE-MIG). Until then the admin page
-    warns; gpt-realtime-2 is not affected."""
+    so VOICE-MIG moves their defaults. The admin page no longer warns about
+    default speech choices; gpt-realtime-2 is not affected."""
     retiring = {name: sorted({ai_models.retires_on(p, m).isoformat() for p, m in t.default
                               if ai_models.retires_on(p, m)})
                 for name, t in ai_models.TASKS.items() if t.kind != "text"}
-    assert retiring == {"voice_aria": [], "voice_receptionist": [], "transcribe": ["2027-02-26"],
-                        "speak": ["2027-01-06"], "voice_preview": ["2027-01-06"]}
+    assert retiring == {"voice_aria": [], "voice_receptionist": [], "transcribe": [],
+                        "speak": [], "voice_preview": []}
 
 
 @pytest.mark.parametrize("model,on", [
@@ -211,10 +211,27 @@ def test_a_retiring_model_set_by_the_environment_is_warned_about(tmp_path, monke
     finally:
         ai_models.invalidate()
     assert rows["meeting"]["retiring"] == [{"provider": "openai", "model": "gpt-5", "retires_on": "2026-12-11"}]
-    assert rows["speak"]["retiring"] == [{"provider": "openai", "model": "tts-1", "retires_on": "2027-01-06"}]
+    assert rows["speak"]["retiring"] == []
 
 
 @pytest.mark.parametrize("model,on", [("tts-1", date(2027, 1, 6)), ("gpt-4o-mini-tts", date(2027, 1, 6)),
                                       ("whisper-1", date(2027, 2, 26)), ("gpt-realtime-2", None)])
 def test_the_speech_dates_are_openai_s(model, on):
     assert ai_models.retires_on("openai", model) == on
+
+
+@pytest.mark.parametrize("model,on", [("gpt-4o-transcribe", date(2027, 2, 26)),
+    ("gpt-4o-mini-transcribe", date(2027, 2, 26)), ("gpt-4o-mini-transcribe-2025-12-15", date(2027, 2, 26)),
+    ("gpt-4o-transcribe-diarize", date(2027, 2, 26)), ("gpt-realtime", date(2027, 1, 20)),
+    ("gpt-realtime-2025-08-28", date(2027, 1, 20))])
+def test_voice_mig_additional_retirements(model, on):
+    assert ai_models.retires_on("openai", model) == on
+
+
+def test_retired_logged_once_per_model(monkeypatch, caplog):
+    monkeypatch.setattr(ai_models, "_retired_logged", set())
+    monkeypatch.setattr(ai_models, "_today", lambda: date(2027, 2, 26))
+    monkeypatch.setattr(ai_models, "_choices", lambda: {"transcribe": [("openai", "whisper-1")]})
+    for _ in range(3):
+        assert ai_models.openai_model("transcribe") == "gpt-transcribe"
+    assert sum("whisper-1 has been retired" in r.message for r in caplog.records) == 1

@@ -43,7 +43,7 @@ Sources: [deprecations](https://developers.openai.com/api/docs/deprecations), [t
 ### What the findings decide
 
 1. **Transcription:** default `transcribe` to **`gpt-transcribe`**: it's documented for transcribing committed turns, which is what server VAD gives us, and it's the cheaper of the two. Don't use `gpt-live-transcribe` in VAD sessions without a staging call proving it works.
-2. **Text to speech:** a new small module (`services/speech.py`) that opens a short Realtime WebSocket session with `gpt-realtime-2.1-mini` (GA shape, as `realtime_voice.py` uses), with `output_modalities: ["audio"]`, `audio/pcm` 24 kHz output, the chosen voice and optional `instructions`, sends the text and collects `response.output_audio.delta` until `response.done`, with a 30-second timeout. The **instructions tell the model to read the text exactly as given**, not to answer it (it's a conversational model). The tests check the request sequence, and a test proves a text that looks like a question ("What's 2+2?") is passed through as text to read.
+2. **Text to speech:** a new small module (`services/speech.py`) that opens a short Realtime WebSocket session with `gpt-realtime-2.1-mini` (GA shape, as `realtime_voice.py` uses), with `output_modalities: ["audio"]`, `audio/pcm` 24 kHz output, the chosen voice and optional `instructions`, sends the text and collects `response.output_audio.delta` until `response.done`. **Timeouts (amended 27 Nov by Claude Code, review 1 finding 1):** connecting and session setup 30 s each; the audio stream `min(300, 30 + 0.06 × characters)` seconds, so a 4,096-character read-aloud gets about 4 minutes and a short one 30 s. The **instructions tell the model to read the text exactly as given**, not to answer it (it's a conversational model). The tests check the request sequence, and a test proves a text that looks like a question ("What's 2+2?") is passed through as text to read.
 3. **Format:** wrap the PCM as **WAV** on the server (standard library `wave`, no new dependency) and return `{"audio": base64, "format": "wav"}`. Every frontend caller of `/v1/tts` must play the `format` it's given (check and update them; today they may assume MP3).
 4. **Voices:** a fixed mapping for the three that don't exist: `nova → shimmer` (Aria's realtime voice is already `shimmer`, `ARIA_REALTIME_VOICE`), `onyx → cedar`, `fable → ballad`. Valid voices pass through; anything else falls to `shimmer`.
 5. **Voice previews:** the same module, with the receptionist's preset voice and accent as `instructions`. **Voices the receptionist uses on calls must exist in realtime** (they already do, since calls use `gpt-realtime-2`), so previews now sound like the real calls.
@@ -53,7 +53,7 @@ Sources: [deprecations](https://developers.openai.com/api/docs/deprecations), [t
 ## What it does
 
 1. **Transcription (`transcribe`):** default to the confirmed replacement; `compatible` lists it (and keeps `whisper-1` only until its date, which the `RETIRING` table already enforces). Both realtime session builders keep the GA shape exactly, changing only the model name.
-2. **Text to speech (`speak`, `/v1/tts`):** move to the confirmed replacement through its own API. `/v1/tts` keeps its contract (`{"audio": base64, "format": "mp3"}`), its auth, rate limit, `_assert_ai_access(... "aria_voice")` and 4,096-character cap. A voice the new model lacks maps to the nearest that exists (a fixed, tested mapping), never an error.
+2. **Text to speech (`speak`, `/v1/tts`):** move to the confirmed replacement through its own API. `/v1/tts` keeps its contract (`{"audio": base64, "format": "wav"}` per decision 3), its auth, rate limit, `_assert_ai_access(... "aria_voice")` and 4,096-character cap. A voice the new model lacks maps to the nearest that exists (a fixed, tested mapping), never an error.
 3. **Voice previews (`voice_preview`):** use the confirmed replacement. **Recommended:** generate previews with the same model and voice family the receptionist actually uses on calls (`gpt-realtime-2`), if Step 0 shows that's supported, so what an owner hears in the preview is what callers hear. Accent steering is kept where the new model supports instructions; if not, say so in the ticket.
 4. **Fallback chains:** after 6 Jan no retiring model remains in any chain; each task falls to a working model or fails honestly with a logged reason (the HK-3 behaviour).
 5. **Prices:** add each new model's published price to `ai_costs` / `profit_guard`, so every call is costed (the profit rule). A model with no price is refused before any spend (`require_priced`).
@@ -92,9 +92,154 @@ Then, on staging after merge (Mike, with Claude's steps): one Aria voice reply p
 
 ## Completion evidence (filled in by the builder)
 
-- Step 0 findings with links and the date read:
-- `./check.sh full` output:
-- Status: in progress
+**North Star:** P3 / Phase 2 (voice continuity), P7 (speech enters through
+`ai_router.speech`, using the switchboard and a metered OpenAI adapter).
+No new business data, provider, model client at an endpoint, or schema change.
+Claude Code remains the independent reviewer; nothing is committed or pushed.
+
+**Implementation (27 Nov 2026):**
+
+- `transcribe` defaults to `gpt-transcribe`; the two live session builders and
+  live voices are unchanged. Frozen JSON payload snapshots capture both old
+  GA payloads with only their transcription model substituted. The receptionist
+  snapshot evaluates its existing payload expression without starting a call.
+- `speak` and `voice_preview` use `gpt-realtime-2.1-mini` via the shared router
+  and `services/speech.py`. One text item is read verbatim, audio deltas become
+  mono PCM16/24 kHz WAV, and each connection has a 30-second deadline. Failed,
+  incomplete, empty or malformed audio fails honestly. Connections close on
+  success, failure, cancellation and timeout.
+- Previews resolve presets with the same `resolve_preset` path as live call
+  setup, preserve the exact voice (including Nova) and accent instructions,
+  and retry once on a fresh session with the same supported model. There is
+  no second confirmed compatible model in the chain and no Speech API fallback.
+  `/v1/tts` alone maps Nova/Onyx/Fable; valid realtime voices pass through.
+- `/v1/tts` retains auth, feature gate, rate limit and 4,096-character cap;
+  returns base64 WAV and `format: "wav"`. Both preview routes return
+  `audio/wav`. Source search found no frontend `/v1/tts` caller. The two preview
+  UIs use Blob object URLs (`ReceptionistTab.tsx:292`,
+  `AdminOnboardingWizard.tsx:245`); no frontend MIME assumption needed changing.
+- Successful and failed connected speech attempts record modality-specific
+  costs in the existing voice ledger. Missing usage uses a conservative
+  estimate; cached tokens use the ordinary rate. Unpriced speech is refused
+  before connecting. The transcription minute price is explicit and covered
+  by the existing conservative live-call allowance, not double-counted.
+- Retirement dates extended as requested; retirement logged once per model.
+  Retired Speech API choices fall to the new default even before shutdown
+  because their API is incompatible. Whisper remains selectable until its
+  date. Neither speech task had a legacy environment variable; tests inject
+  one to prove retirement and compatibility checks cannot be bypassed by it.
+  Priced Realtime speech models are refused for text-only tasks.
+
+**Official references rechecked by builder, 27 Nov 2026:**
+[Realtime conversations](https://developers.openai.com/api/docs/guides/realtime-conversations),
+[client events](https://developers.openai.com/api/reference/resources/realtime/client-events),
+[server events](https://developers.openai.com/api/reference/resources/realtime/server-events),
+[pricing](https://developers.openai.com/api/docs/pricing),
+[mini model](https://developers.openai.com/api/docs/models/gpt-realtime-2.1-mini).
+The approved Step 0 findings above remain the migration basis. The mini model
+lists text $0.60/$2.40 and audio $10/$20 per million tokens, converted at the
+ledger's £1=$1.27 convention. GA accepts an integer output cap only up to
+4,096 or `"inf"`; the adapter uses `"inf"` (this model's finite 32,000-token
+maximum) to accommodate longer text, and that maximum for unknown-usage
+estimates. Memory is bounded to five minutes of PCM audio.
+
+**Tests first:** before implementation, the required two test files yielded
+`48 failed, 47 passed, 15 errors` (new defaults/prices/adapter absent), using
+fake sockets only. Two additional regressions for text-task exclusion and
+full output capacity failed before their fixes. New tests include every
+preset, endpoint contracts/access/caps, all four routing dates, saved/env
+choices, WAV decoding and chunk order, actual SQLite ledger writes, refused
+unpriced calls, cancellation, and an actual short deadline against a silent
+fake socket. No live OpenAI calls were made.
+
+**Final verification (27 Nov 2026):**
+
+- `.venv/bin/python -m pytest backend/tests/test_hk3_model_retirement.py backend/tests/test_voice_mig.py -v`:
+  **127 passed**, 14 warnings, 2.51s. All provider traffic mocked.
+- `./check.sh full` selected this worktree's executable `.venv/bin/python`:
+  **5,746 passed, 399 skipped, 220 subtests passed**; all five gates green.
+  The one gate skip is ESLint (no lint script), as on the baseline. Existing
+  deprecation warnings remain. The complete command output follows.
+- `git diff --check`: clean. Test-created root `data.db` removed after checks;
+  no `data.db` remains in the worktree. No commit, push, deployment or live call.
+
+```text
+------------------------------------------------------------
+  FRONTEND
+------------------------------------------------------------
+  PASS  tsc --noEmit
+  SKIP  eslint  (no lint script in package.json)
+------------------------------------------------------------
+  BACKEND
+------------------------------------------------------------
+  PASS  python syntax (py_compile)
+        All checks passed!
+  PASS  ruff
+            now = datetime.utcnow()
+
+        backend/tests/test_plan_enforcement.py::test_admin_exception_requires_platform_admin_not_paid_plan[True-whatsapp_briefing_api-route1-PUT]
+          /Users/michaelrickards/dev/bh2-VOICE-MIG/backend/whatsapp_briefing_api.py:678: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+            now = datetime.utcnow().isoformat()
+
+        backend/tests/test_stripe_webhook_correctness.py: 48 warnings
+          /Users/michaelrickards/dev/bh2-VOICE-MIG/backend/main.py:1208: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+            business.last_stripe_event_at = datetime.utcnow()
+
+        backend/tests/test_stripe_webhook_correctness.py::TestCheckoutIsDeduplicatedToo::test_a_replayed_checkout_applies_once
+        backend/tests/test_stripe_webhook_correctness.py::TestCheckoutIsDeduplicatedToo::test_a_checkout_is_recorded_in_the_audit_table
+          /Users/michaelrickards/dev/bh2-VOICE-MIG/backend/main.py:1099: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+            business.last_stripe_event_at = datetime.utcnow()
+
+        backend/tests/test_tenant_isolation_backend_path.py: 55 warnings
+          /Users/michaelrickards/dev/business-hero-2/.venv/lib/python3.12/site-packages/sqlalchemy/engine/cursor.py:1201: DeprecationWarning: The default date converter is deprecated as of Python 3.12; see the sqlite3 documentation for suggested replacement recipes
+            rows = dbapi_cursor.fetchall()
+
+        backend/tests/test_tenant_isolation_backend_path.py: 60 warnings
+          /Users/michaelrickards/dev/business-hero-2/.venv/lib/python3.12/site-packages/sqlalchemy/engine/cursor.py:1201: DeprecationWarning: The default timestamp converter is deprecated as of Python 3.12; see the sqlite3 documentation for suggested replacement recipes
+            rows = dbapi_cursor.fetchall()
+
+        -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+        5746 passed, 399 skipped, 125844 warnings, 220 subtests passed in 172.75s (0:02:52)
+  PASS  pytest
+------------------------------------------------------------
+  PREFLIGHT (deploy traps)
+------------------------------------------------------------
+
+        TRAP 1 — requirements.txt sync
+          PASS  every backend dep is present in root requirements.txt
+
+        TRAP 2 — trailing newline on requirements.txt
+          PASS  trailing newline present
+
+        TRAP 3 — repo location
+          PASS  repo is outside CloudStorage/Dropbox
+
+        TRAP 4 — create_all() RLS drift warning
+          PASS  no models.py changes on this branch
+                comparison base: origin/main
+
+        TRAP 5 — secret scan on staged/changed files
+          PASS  no secret patterns in changed files
+
+        PREFLIGHT PASSED — safe to push.
+
+  PASS  preflight
+------------------------------------------------------------
+  5 passed   0 failed   1 skipped
+  Green. Safe to proceed.
+------------------------------------------------------------
+```
+
+**Manual staging confirmation (not performed by automated checks):** in Aria,
+play one voice reply and check its transcript; in receptionist settings and
+admin onboarding, play the preset previews, specifically `nova_american`;
+then make the ticket's staging receptionist test call on that preset and
+check its transcript. Also confirm a question supplied to `/v1/tts` is read
+rather than answered and WAV audio plays. The full check cannot prove browser
+playback, verbatim model obedience, accent quality or provider support for
+Nova. No staging or production call was triggered by the builder.
+
+- Status: in review
 
 ### Builder escalation — 27 Nov 2026 (AGENTS.md §8)
 
@@ -230,3 +375,96 @@ is needed to commit. The ticket edit remains unstaged; no commit or push occurre
 - **Live calls are unchanged** apart from the transcription model name, as the ticket requires. The `nova_american` preset isn't touched.
 - **Staging check added:** a `nova_american` preview, and one staging call on it. If either fails, that's a separate ticket to retire the preset (Mike's decision), not part of VOICE-MIG.
 - Builder: write tests and code now. Don't commit (the sandbox can't write the shared Git metadata); leave changes in the worktree and Claude Code commits them.
+
+### Review 1 fixes — blocked by ticket conflict (27 Nov 2026)
+
+**Status: blocked.** Mike instructed the builder to stop and record any
+conflict between a review change and this ticket. Review 1 finding 1 requires
+an audio-stream deadline of `min(300, 30 + len(text) * 0.06)` seconds, retaining
+30 seconds for connection/session setup. Step 0 decision 2 explicitly requires
+"a 30-second timeout" for collecting audio until `response.done`; the existing
+Completion evidence likewise describes a 30-second deadline. At 4,096
+characters the review requires 275.76 seconds, so these requirements conflict.
+The later escalation resolution concerns voices only and does not amend this
+deadline. The requested change serves North Star P3 / Phase 2 and stability,
+but needs the ticket's timeout decision amended before implementation proceeds.
+
+**Review 1 fixes:** none applied; stopped at finding 1 as instructed. Findings
+2–4 remain pending. No implementation or regression tests changed, and no
+commit or push performed. The earlier verification above describes the
+pre-review implementation, not repaired code. Full-check output for this
+blocked review pass will be recorded below.
+
+**Blocked-pass verification:** `./check.sh full` (executable worktree
+`.venv/bin/python`, Python 3.12.14), exit 0. This verifies the existing build;
+it does not resolve the review findings. `git diff --check` is clean.
+
+```text
+------------------------------------------------------------
+  FRONTEND
+------------------------------------------------------------
+  PASS  tsc --noEmit
+  SKIP  eslint  (no lint script in package.json)
+------------------------------------------------------------
+  BACKEND
+------------------------------------------------------------
+  PASS  python syntax (py_compile)
+        All checks passed!
+  PASS  ruff
+            now = datetime.utcnow()
+
+        backend/tests/test_plan_enforcement.py::test_admin_exception_requires_platform_admin_not_paid_plan[True-whatsapp_briefing_api-route1-PUT]
+          /Users/michaelrickards/dev/bh2-VOICE-MIG/backend/whatsapp_briefing_api.py:678: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+            now = datetime.utcnow().isoformat()
+
+        backend/tests/test_stripe_webhook_correctness.py: 48 warnings
+          /Users/michaelrickards/dev/bh2-VOICE-MIG/backend/main.py:1208: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+            business.last_stripe_event_at = datetime.utcnow()
+
+        backend/tests/test_stripe_webhook_correctness.py::TestCheckoutIsDeduplicatedToo::test_a_replayed_checkout_applies_once
+        backend/tests/test_stripe_webhook_correctness.py::TestCheckoutIsDeduplicatedToo::test_a_checkout_is_recorded_in_the_audit_table
+          /Users/michaelrickards/dev/bh2-VOICE-MIG/backend/main.py:1099: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+            business.last_stripe_event_at = datetime.utcnow()
+
+        backend/tests/test_tenant_isolation_backend_path.py: 55 warnings
+          /Users/michaelrickards/dev/business-hero-2/.venv/lib/python3.12/site-packages/sqlalchemy/engine/cursor.py:1201: DeprecationWarning: The default date converter is deprecated as of Python 3.12; see the sqlite3 documentation for suggested replacement recipes
+            rows = dbapi_cursor.fetchall()
+
+        backend/tests/test_tenant_isolation_backend_path.py: 60 warnings
+          /Users/michaelrickards/dev/business-hero-2/.venv/lib/python3.12/site-packages/sqlalchemy/engine/cursor.py:1201: DeprecationWarning: The default timestamp converter is deprecated as of Python 3.12; see the sqlite3 documentation for suggested replacement recipes
+            rows = dbapi_cursor.fetchall()
+
+        -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+        5746 passed, 399 skipped, 125844 warnings, 220 subtests passed in 169.88s (0:02:49)
+  PASS  pytest
+------------------------------------------------------------
+  PREFLIGHT (deploy traps)
+------------------------------------------------------------
+
+        TRAP 1 — requirements.txt sync
+          PASS  every backend dep is present in root requirements.txt
+
+        TRAP 2 — trailing newline on requirements.txt
+          PASS  trailing newline present
+
+        TRAP 3 — repo location
+          PASS  repo is outside CloudStorage/Dropbox
+
+        TRAP 4 — create_all() RLS drift warning
+          PASS  no models.py changes on this branch
+                comparison base: origin/main
+
+        TRAP 5 — secret scan on staged/changed files
+          PASS  no secret patterns in changed files
+
+        PREFLIGHT PASSED — safe to push.
+
+  PASS  preflight
+------------------------------------------------------------
+  5 passed   0 failed   1 skipped
+  Green. Safe to proceed.
+------------------------------------------------------------
+```
+
+**Cleanup:** removed check-created `data.db`; no `data.db` remains in
+the worktree. No behaviour to click-test changed in this blocked pass.

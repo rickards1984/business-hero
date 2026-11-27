@@ -49,6 +49,9 @@ TTS_PENCE_PER_1K_CHARS_BY_MODEL = {"tts-1": 1.2, "tts-1-hd": 2.4, "gpt-4o-mini-t
 MODEL_MAX_OUTPUT_TOKENS = {"gpt-4o": 16384, "gpt-4o-mini": 16384, "gpt-4.1": 32768, "gpt-4.1-mini": 32768,
                            "gpt-5": 128000, "gpt-5-mini": 128000, "gpt-5.4": 128000, "tts-1": 0}
 DEFAULT_MAX_OUTPUT_TOKENS = 128000
+# VOICE-MIG: OpenAI $0.0045/min (27 Nov 2026); included in the existing
+# conservative live-call allowance below, not added again to the ledger.
+TRANSCRIBE_PENCE_PER_MINUTE = {"gpt-transcribe": .0045 * 100 / 1.27, "whisper-1": .006 * 100 / 1.27}
 VOICE_DEFAULT_PENCE = 16                       # $0.20 a minute with Twilio folded in (PRICING-MODEL §2)
 TOPUP_METER = "outreach_topup_pence"           # OUT-19 F: paid top-ups
 ALERTED_METER = "profit_alerted"               # once per month per threshold
@@ -570,3 +573,24 @@ def install_openai_hook() -> None:
         current = getattr(owner, attr, None)
         if current is not None and not getattr(current, "_profit_wrapped", False):
             setattr(owner, attr, wrap_create(current, recorder))
+
+
+
+def record_realtime_speech(*, model, input_tokens, output_tokens, pence, estimated, business_id=None) -> None:
+    """Record each WebSocket speech attempt, including failed/cancelled ones.
+
+    Uses the existing voice ledger purpose, so it appears beside old TTS costs.
+    Called off the event loop. Recording errors are logged, as for SDK calls.
+    """
+    from services import ai_costs
+    from sqlmodel import Session
+    def go():
+        bid = business_id
+        if bid is None:
+            bid, _ = _attribution.get() or (PLATFORM, "voice")
+        with Session(_engine()) as session:
+            ai_costs.record(session, None if bid == PLATFORM else bid, purpose="voice", provider="openai",
+                            model=model, input_tokens=input_tokens, output_tokens=output_tokens,
+                            pence=pence, estimated=estimated)
+            session.commit()
+    _safely(go)

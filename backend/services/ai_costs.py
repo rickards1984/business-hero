@@ -46,6 +46,8 @@ logger = logging.getLogger(__name__)
 
 TOTAL = "ai_pence"
 DEFAULT_PRICES = {
+    # VOICE-MIG: OpenAI pricing, 27 Nov 2026; text $0.60/$2.40 per million.
+    "openai/gpt-realtime-2.1-mini": (0.60 * 100 / 1.27, 2.40 * 100 / 1.27, 0),
     # OpenAI (developers.openai.com/api/docs/pricing). Web search $10/1k calls
     # (reasoning models also pay search content at the model's input rate),
     # $25/1k for non-reasoning models.
@@ -366,3 +368,41 @@ def economics(session, *, period: str) -> dict:
                 m[field] += int(value)
     return {"period": period, "businesses": out, "platform_pence": sum(b["total_pence"] for b in out.values()),
             "alarm_pence": os.environ.get("AI_MONTHLY_ALARM_PENCE"), "kill_pence": os.environ.get("AI_MONTHLY_KILL_PENCE")}
+
+
+# Audio is separately priced; never apply the cheaper text rate to audio.
+# OpenAI pricing, 27 Nov 2026: $10 input / $20 output per million.
+REALTIME_AUDIO_PRICES = {"gpt-realtime-2.1-mini": (10 * 100 / 1.27, 20 * 100 / 1.27)}
+
+
+def require_speech_priced(model: str) -> None:
+    require_priced("openai", model)
+    if model not in REALTIME_AUDIO_PRICES:
+        raise Unpriced(f"No audio price is set for {model}")
+
+
+def speech_cost(model: str, usage, *, input_bound: int, output_bound: int) -> dict:
+    """Realtime usage by modality; missing usage is a conservative bound.
+
+    Cached tokens are charged at the ordinary rate (conservative). The new
+    speech session has no audio/image input. Unknown token modalities use the
+    higher audio rate instead of silently being counted as text.
+    """
+    require_speech_priced(model)
+    text_in, text_out, _ = price("openai", model)
+    audio_in, audio_out = REALTIME_AUDIO_PRICES[model]
+    try:
+        ti, to = usage["input_tokens"], usage["output_tokens"]
+        di, do = usage["input_token_details"], usage["output_token_details"]
+        xi, ai, xo, ao = di["text_tokens"], di["audio_tokens"], do["text_tokens"], do["audio_tokens"]
+        if not all(type(v) is int and v >= 0 for v in (ti, to, xi, ai, xo, ao)):
+            raise ValueError("Invalid usage")
+        if xi + ai != ti or xo + ao != to:
+            raise ValueError("Unknown token modality")
+        pence = (xi * text_in + ai * audio_in + xo * text_out + ao * audio_out) / 1e6
+        estimated = False
+    except (TypeError, KeyError, ValueError):
+        ti, to = input_bound, output_bound
+        pence = (ti * max(text_in, audio_in) + to * max(text_out, audio_out)) / 1e6
+        estimated = True
+    return dict(input_tokens=ti, output_tokens=to, pence=pence, estimated=estimated)

@@ -330,7 +330,7 @@ def test_the_overview_tells_the_page_how_many_models_each_task_takes(db):
     with Session(db) as s:
         rows = {r["task"]: r for r in admin().overview(s)["tasks"]}
     assert rows["chat_complex"]["max_chain"] == 6 and rows["quote"]["max_chain"] == 1
-    assert rows["voice_preview"]["max_chain"] == 3 and rows["support"]["max_chain"] == 6     # AI-1d
+    assert rows["voice_preview"]["max_chain"] == 1 and rows["support"]["max_chain"] == 6     # AI-1d
     assert rows["meeting"]["max_chain"] == 6                                                # AI-1d part 2
     assert {o["provider"] for o in rows["quote"]["options"] if o["usable"]} == {"openai"}
     assert {o["provider"] for o in rows["support"]["options"] if o["usable"]} == {"openai", "anthropic"}

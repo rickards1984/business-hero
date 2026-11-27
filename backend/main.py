@@ -1,6 +1,5 @@
 """FastAPI application for AI Admin Assistant."""
 
-from services import ai_models  # AI-1: every AI call names a task
 import os
 import re
 import json
@@ -2523,12 +2522,12 @@ async def text_to_speech(
     token: str = Depends(get_access_token),
     session: Session = Depends(get_session),
 ):
-    """Convert text to speech using OpenAI TTS API.
+    """Convert text to speech through the Realtime speech adapter.
     
-    Returns audio as base64-encoded MP3.
+    Returns audio as base64-encoded WAV.
     Voice options: alloy, echo, fable, onyx, nova, shimmer
     """
-    from openai import OpenAI
+    from services import ai_router
     
     # Verify user is authenticated
     user = await verify_supabase_token(token)
@@ -2544,11 +2543,6 @@ async def text_to_speech(
         if not text:
             raise HTTPException(status_code=400, detail="Text is required")
         
-        # Validate voice option
-        valid_voices = ["alloy", "echo", "fable", "onyx", "nova", "shimmer"]
-        if voice not in valid_voices:
-            voice = "nova"
-        
         # Limit text length to control costs (roughly 4096 chars max)
         if len(text) > 4096:
             text = text[:4096]
@@ -2557,19 +2551,12 @@ async def text_to_speech(
         if not openai_api_key:
             raise HTTPException(status_code=500, detail="OpenAI API key not configured")
         
-        client = OpenAI(api_key=openai_api_key, timeout=30.0, max_retries=1)
-        
-        response = client.audio.speech.create(
-            model=ai_models.openai_model("speak"),  # AI-1: the "speak" task (tts-1 by default)
-            voice=voice,
-            input=text,
-            response_format="mp3"
-        )
-        
+        audio = await ai_router.speech("speak", text, voice=voice)
+
         # Return audio as base64
-        audio_base64 = base64.b64encode(response.content).decode('utf-8')
+        audio_base64 = base64.b64encode(audio).decode('utf-8')
         
-        return {"audio": audio_base64, "format": "mp3"}
+        return {"audio": audio_base64, "format": "wav"}
         
     except HTTPException:
         raise
