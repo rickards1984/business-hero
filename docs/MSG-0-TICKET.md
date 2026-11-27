@@ -1,57 +1,121 @@
-# MSG-0: streaming replies in the AI router (and prompt caching)
+# MSG-0: streaming replies in the AI router (v2)
 
-**ID** MSG-0 (design: `docs/MSG-1-DESIGN.md` §5.4, §5.2 cost controls, §11 MSG-0/1 follow-ups)
-**Goal** A chat round can stream its reply word by word from any provider in the chain, with the same failover, costing and safety as today's `ai_chat.turn`, so MSG-1's messenger can show replies as they're written. Plus Anthropic prompt caching, the biggest single cost lever for chat.
-**Dependencies** None. No migration, no endpoint change, no UI: MSG-1 is the first caller.
-**Affected systems** Backend: `services/ai_chat.py` (adapters, `turn`), `services/ai_costs.py` (cached-token prices), tests.
-**Security & data risk** **AMBER.** No data or money moves, but costing is the profit rule: a streamed or cached call that isn't costed correctly undercounts spend.
-**Builder** Claude Code. **Reviewer** Codex.
-**Branch** `ticket/MSG-0-streaming`. **Budget band** M. **Max repair cycles** 3.
+**ID** MSG-0 (design: `docs/MSG-1-DESIGN.md` §5.4, §11). v2 answers Codex packet review 1 (`audits/MSG-0-CODEX-PACKET-REVIEW-1.md`); §8 maps each finding.
+**Goal** One chat round can stream its reply as it's written, from any provider in the chain, with exactly today's failover, costing and safety, so MSG-1's messenger can show replies word by word.
+**North Star** **P7, the model router:** every model call goes through the one routing layer; streaming is added there, not beside it.
+**Scope change from v1:** **prompt caching is moved to its own ticket, MSG-0b** (review 1 findings 1, 3, 4, 8 show it needs its own costing contract across `ai_router`, `ai_chat` and `ai_text`). MSG-0 doesn't touch cached-token accounting, request caching or `ai_text`.
+**Dependencies** None. No migration, endpoint or UI: MSG-1 is the first caller.
+**Affected systems** `backend/services/ai_chat.py` only (new streaming adapters and `turn_stream`), plus tests.
+**Non-goals** Changing `turn` or any current caller; caching; `ai_text`/`ai_router.json_chat`; durable turns, reconnect, cumulative authorisation and the operation vocabulary (all **MSG-1**).
+**Security & data risk** **AMBER**: no data or money moves, but every attempt must be costed (the profit rule).
+**Builder** Claude Code. **Reviewer** Codex. **Branch** `ticket/MSG-0-streaming`. **Budget band** M. **Max repair cycles** 3.
 
-## What exists today (checked on f3fda20)
+## 1 · Current evidence (origin/main f3fda20)
 
-- `ai_chat.turn(task, *, business_id, messages, tools, …)` makes **one round** on the first provider that answers (`ai_models.resolve(task)`), recording each attempt's cost (`_record`, provider usage or the `_worst` estimate marked estimated), optionally reserving deeper-thinking budget (`RESERVATIONS`, in memory). It **never runs a tool**: it returns `content`, `tool_calls` `[{id, name, arguments}]`, `truncated`, `provider`, `model`. So failing over within a round can't repeat a tool.
-- Adapters: `_openai_compatible` (OpenAI SDK `chat.completions.create`, also xAI) and `_anthropic` (httpx POST to Messages API, `anthropic-version: 2023-06-01`, tools translated by `to_anthropic`). Neither streams. `Truncated` is raised when a reply with tool calls hits the output limit. `Rejected` (400/404/413/422) isn't billed and doesn't trip the breaker.
-- `_tokens(usage)` reads `prompt_tokens/completion_tokens` or `input_tokens/output_tokens` only. **No prompt caching** anywhere (`cache_control` appears nowhere).
+- `ai_chat.turn` (`ai_chat.py:465–518`): one round over `ai_models.resolve(task)`; skips providers that are down or have no key (`:476`); optional `budget_business` reservation via `RESERVATIONS.admit/settle` (`:478–483`, in memory, `_Reservations` `:167`); `Rejected` (400/404/413/422, `REJECTED_STATUSES` `:281`) is settled unbilled and doesn't trip the breaker (`:490–496`); any other `ProviderError` is recorded at reported usage or the `_worst` estimate (`:448`), settled, trips the breaker unless `Truncated` (`:497–507`); success recorded and settled (`:508–513`); all failed → `AllProvidersFailed` (`:518`). **It never runs a tool** (module docstring `:12–15`).
+- Ledger: `_record` (`:246`) never raises; returns False when the ledger write fails, and settlement then keeps the spend as unrecorded (`outcome["recorded"]`).
+- Adapters: `_openai_compatible` (`:309`, OpenAI SDK, also xAI) and `_anthropic` (`:404`, httpx POST); tool calls returned as `[{id, name, arguments: JSON string}]` (`_tool_calls_out` `:300`; Anthropic `:422`). `Truncated` when a reply with tool calls hits the limit (`:347`, `:426`); a text-only truncated reply is returned with `truncated=True`.
+- Usage parsing: `_tokens` (`:436`) takes both counts or None; Anthropic usage via `ai_router._anthropic_usage` (`ai_router.py:223`).
+- Caller: `assistant_chat.py:880–886` runs `turn` in `asyncio.to_thread`.
 
-## What it does
+## 2 · The interface
 
-1. **`ai_chat.turn_stream(task, *, business_id, messages, tools, on_event, cancel, …)`**: same signature and return value as `turn`, plus:
-   - `on_event(event)`: called with typed events: `{"type": "text_delta", "text"}`, `{"type": "attempt_failed", "provider"}` (so the UI can discard partial text: "trying again"), `{"type": "usage", ...}`, `{"type": "done"}`. **No tool-call fragments are emitted**; tool calls are returned only complete, in the final reply, with arguments parsed and validated as JSON. A tool call with unparseable arguments is a `ProviderError` for that attempt.
-   - `cancel`: a `threading.Event`. Checked between chunks; when set, the provider stream is closed, the attempt's cost recorded (usage if reported, else the worst-case estimate, marked estimated), and `turn_stream` raises `Cancelled`. No fallback after a cancel.
-   - **Fallback:** if a provider fails mid-stream, its partial text is discarded (the `attempt_failed` event), its cost recorded as today, and the next provider starts the round afresh. Since a round never runs tools, nothing is repeated. (Continuing *across* rounds after a committed tool is MSG-1's durable transcript, §5.4.)
-   - Breaker, `Rejected`, `Truncated`, `budget_business` reservation and settlement behave exactly as in `turn`.
-2. **Adapters:** OpenAI/xAI with `stream=True` and `stream_options={"include_usage": True}`, assembling content and tool-call deltas by index; Anthropic with `"stream": true` over httpx streaming, assembling `content_block_delta` text and `input_json_delta` tool input, usage from `message_start`/`message_delta`.
-3. **Prompt caching (Anthropic):** mark the system prompt and the tool definitions with `cache_control: {"type": "ephemeral"}` (the last tool and the system block), in both `turn` and `turn_stream`. OpenAI caches automatically; nothing to send.
-4. **Costing cached tokens:** `_tokens` and `_pence` account for `cache_creation_input_tokens` and `cache_read_input_tokens` (Anthropic) and `prompt_tokens_details.cached_tokens` (OpenAI) at their published rates, added to `ai_costs` for each priced model. A provider that reports cached tokens without a known cache rate is costed at the full input rate (cautious side).
-5. `turn` stays as it is for every current caller; `turn_stream` is new. Shared code is factored, not duplicated.
+```python
+ai_chat.turn_stream(task, *, business_id, messages, tools=None, timeout=120.0, openai_client=None,
+                    purpose=None, budget_business=None,
+                    on_event: Callable[[dict], None], cancel: threading.Event) -> reply
+```
+Returns exactly what `turn` returns (`content`, `tool_calls` with `arguments` as a **JSON string**, `truncated`, `provider`, `model`). Raises what `turn` raises, plus `Cancelled`.
 
-## Acceptance criteria
+**Events** (all carry `attempt`, an integer starting at 1 per call):
+- `{"type": "attempt_start", "attempt", "provider", "model"}`
+- `{"type": "text_delta", "attempt", "text"}`
+- `{"type": "attempt_failed", "attempt", "provider"}`: the consumer **discards that attempt's text** ("trying again").
+- `{"type": "done", "attempt"}`: emitted once, just before return, for the successful attempt.
 
-- [ ] `turn_stream` returns the same reply shape as `turn` for the same provider output (text-only, tool calls, both), for OpenAI, xAI and Anthropic (mocked streams).
-- [ ] Text deltas concatenate to exactly the final content.
-- [ ] A provider failing mid-stream: `attempt_failed` emitted, partial cost recorded, next provider answers, final content is only the second provider's.
-- [ ] A tool call's arguments are never emitted partially; malformed arguments fail that attempt.
-- [ ] Cancel mid-stream: stream closed, cost recorded, `Cancelled` raised, no further provider tried.
-- [ ] Usage missing from a stream: cost recorded at the worst case, marked estimated (same as `turn`).
-- [ ] With caching, the recorded pence for a reply with cache reads/writes matches a hand calculation from the published rates; with no cache fields, it's unchanged from today.
-- [ ] Every existing `turn` test still passes unchanged.
-- [ ] **Must not:** change any current caller's behaviour, change endpoints, run tools inside the router, or emit raw tool arguments to `on_event`.
+No tool-call fragments are ever emitted; complete calls are only in the returned reply. **Mapping to the design (§5.4):** the design's `tool_call_complete` and `error` are produced by MSG-1's turn loop (one `tool_call_complete` per returned call; `error` from the raised exception), not by the router. The text deltas of the successful attempt concatenate to exactly its returned `content`.
 
-## Required tests
+**Threading:** `turn_stream` is synchronous and runs in a worker thread (as `turn` does today). `on_event` is called **in that worker thread**; an async consumer passes a callback that uses `loop.call_soon_threadsafe` to put events on an `asyncio.Queue` (a helper `ai_chat.queue_events(loop, queue)` is provided and tested). If `on_event` raises, it's logged and treated as a cancel.
 
-`backend/tests/test_ai_chat_stream.py` (all providers mocked; no network): each acceptance criterion above, plus breaker tripping on a mid-stream outage, `Rejected` not billed, `Truncated` with tool calls, `budget_business` reservation settled once per attempt, and Anthropic `cache_control` placement in the request body.
+## 3 · Streaming adapters
+
+- **OpenAI / xAI:** `stream=True`, `stream_options={"include_usage": True}`; text from `delta.content`; tool calls assembled by `index` from `delta.tool_calls` (id, name and argument fragments); `finish_reason` from the last choice chunk; usage from the final chunk with empty `choices`.
+- **Anthropic:** `"stream": true` over `httpx` streaming; `message_start` (input usage), `content_block_start` (text or tool_use with id and name), `content_block_delta` (`text_delta` / `input_json_delta`), `content_block_stop`, `message_delta` (`stop_reason`, cumulative output usage), `message_stop`.
+- **Read timeout:** each chunk read is bounded (20 s without a chunk = a `ProviderError` for that attempt), so a stalled stream can't hang the worker.
+
+### 3.1 When a tool call counts as complete
+
+A reply's tool calls are returned only if **all** hold; otherwise the attempt is a `ProviderError` (and nothing from it escapes):
+- the provider's terminal evidence arrived: OpenAI a `finish_reason` (`tool_calls`, `stop`, or `length` → `Truncated` if calls present); Anthropic `content_block_stop` for every tool block and `message_stop`;
+- every call has a non-empty id and name, and no two calls share an index or id;
+- its arguments parse as a JSON **object** (not an array or scalar), and are returned re-serialised as a JSON string.
+
+### 3.2 Final vs provisional usage
+
+- Usage is **final** only if the stream reached its terminal event with usage: OpenAI the usage chunk (after `finish_reason`); Anthropic `message_delta` usage followed by `message_stop` (input from `message_start`, output from the last cumulative `message_delta`, never summed).
+- Anything else (cancel, failure, timeout, EOF before the terminal event, usage chunk missing) is **provisional**: the attempt is recorded at the `_worst` estimate, **marked estimated**, never at the partial counts.
+
+## 4 · Outcome matrix (each row a test, asserting billing, estimated flag, breaker, fallback, reservation, result)
+
+| Case | Recorded | Estimated | Breaker | Next provider | Reservation | Result |
+|---|---|---|---|---|---|---|
+| Provider down or no key | — | — | — | yes | none taken | — |
+| Budget refused before the call | — | — | — | no | refused | `BudgetRefused` |
+| `Rejected` **before the first chunk** | no | — | no | yes | released | — |
+| Error status or exception **after streaming began** | yes, worst | yes | yes | yes | settled once | `attempt_failed` |
+| Stalled read (timeout) | yes, worst | yes | yes | yes | settled once | `attempt_failed` |
+| Tool call incomplete or malformed (§3.1) | yes, final usage if final else worst | per §3.2 | yes | yes | settled once | `attempt_failed` |
+| `Truncated` with tool calls | yes | per §3.2 | **no** | yes | settled once | `attempt_failed` |
+| Text-only truncated | yes, final | no | no | no | settled once | reply, `truncated=True` |
+| Success | yes, final | no | no | no | settled once | reply |
+| Cancel at any point (incl. before the first chunk, between providers, just before return) | yes if a request was sent, worst | yes | **no** | **no** | settled once | `Cancelled` |
+| Ledger write fails | false | — | as row | as row | settled with `recorded=False` | as row |
+| All providers fail | each as above | | | — | each settled | `AllProvidersFailed` |
+
+A failure after streaming began is **never** treated as a `Rejected` (unbilled) refusal. Each attempt that sent a request is recorded exactly once, also with the SDK profit hook installed (`profit_guard.accounted()` as today).
+
+## 5 · Cancellation
+
+- `cancel` is a `threading.Event`. Precedence: once set, nothing else happens except recording and settlement.
+- A small watcher closes the provider stream when `cancel` is set (OpenAI stream `.close()`, httpx response `.close()`), so a blocked read returns promptly: cancel takes effect within **1 second** (tested with a stalled mock stream).
+- Close failures are swallowed and logged; recording and settlement are in `finally` blocks, so every started attempt settles once.
+- An async caller whose task is cancelled must set `cancel` (the `queue_events` helper documents and tests this); the worker then stops as above.
+
+## 6 · Acceptance criteria
+
+- [ ] For OpenAI, xAI and Anthropic (mocked streams), `turn_stream` returns the same reply as `turn` would for the same provider output: text-only, tool calls (one, several, interleaved by index, fragmented names and arguments), both.
+- [ ] The successful attempt's text deltas concatenate to its content; a failed attempt's deltas are followed by `attempt_failed`.
+- [ ] Every row of §4 holds.
+- [ ] §3.1: premature EOF after syntactically valid arguments, missing id or name, duplicate index, array/scalar arguments, and a failure after one call's fragments finished all fail the attempt with no call returned.
+- [ ] §3.2: cancel after `message_start`, failure after an intermediate `message_delta`, cumulative updates not double-counted, OpenAI's empty-choices usage chunk read, interruption before it → worst estimate.
+- [ ] §5: cancel within 1 s on a stalled stream; callback exception → cancel; close failure → still settled once.
+- [ ] `turn`, its callers and all existing tests are unchanged (`git diff` shows no change to `turn`'s body beyond shared helpers extracted with identical behaviour).
+
+## 7 · Required tests
+
+`backend/tests/test_ai_chat_stream.py`, every acceptance criterion, all providers mocked, no network. Shared helpers extracted from `turn` must keep `backend/tests/test_ai_chat.py` passing **unchanged**.
 
 ## Verification
 
 ```bash
 ./check.sh full
-.venv/bin/python -m pytest backend/tests/test_ai_chat_stream.py backend/tests/test_ai_chat*.py -v
+.venv/bin/python -m pytest backend/tests/test_ai_chat_stream.py backend/tests/test_ai_chat.py -v
 ```
 
-## Likely files
+## 8 · Codex packet review 1: where each finding is answered
 
-`backend/services/ai_chat.py`, `backend/services/ai_costs.py`, `backend/tests/test_ai_chat_stream.py` (new).
+| Finding | Answer |
+|---|---|
+| 1 Cache usage discarded upstream | Caching moved to **MSG-0b**, which will cover `ai_router`, `ai_chat` and `ai_text` together |
+| 2 Partial usage | §3.2 final vs provisional; provisional → worst estimate; tests |
+| 3 Cache-write premium | MSG-0b |
+| 4 Cache arithmetic per provider | MSG-0b |
+| 5 Cancellation and threads | §2 threading, §5 watcher, 1 s bound, `finally` settlement, async helper; no fallback, no breaker trip |
+| 6 Complete tool calls | §3.1 terminal evidence, identities, object arguments, JSON-string return |
+| 7 Failure parity | §4 outcome matrix, one test per row |
+| 8 Caching vs existing tests and JSON callers | MSG-0b; MSG-0 leaves request bodies and `test_ai_chat.py` unchanged |
+| 9 Event contract | §2: attempt ids, `attempt_start`/`attempt_failed`/`done`, mapping to the design's `tool_call_complete`/`error` in MSG-1, concatenation only for the successful attempt; non-goals assign durable work to MSG-1 |
+| 10 Traceability | §1 file:line evidence; P7; design §5.4 |
 
 ## Completion evidence (filled in by the builder)
 
