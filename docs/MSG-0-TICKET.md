@@ -1,6 +1,6 @@
-# MSG-0: streaming replies in the AI router (v3)
+# MSG-0: streaming replies in the AI router (v4)
 
-**ID** MSG-0 (design: `docs/MSG-1-DESIGN.md` §5.4, §11). v2 answered Codex packet review 1; v3 answers packet review 2 (`audits/MSG-0-CODEX-PACKET-REVIEW-{1,2}.md`); §8 maps each finding.
+**ID** MSG-0 (design: `docs/MSG-1-DESIGN.md` §5.4, §11). v2 answered Codex packet review 1; v3 answered packet review 2; v4 answers packet review 3 (`audits/MSG-0-CODEX-PACKET-REVIEW-{1,2,3}.md`); §8 maps each finding.
 **Goal** One chat round can stream its reply as it's written, from any provider in the chain, with exactly today's failover, costing and safety, so MSG-1's messenger can show replies word by word.
 **North Star** **P7, the model router:** every model call goes through the one routing layer; streaming is added there, not beside it.
 **Scope change from v1:** **prompt caching is moved to its own ticket, MSG-0b** (review 1 findings 1, 3, 4, 8 show it needs its own costing contract across `ai_router`, `ai_chat` and `ai_text`). MSG-0 doesn't touch cached-token accounting, request caching or `ai_text`.
@@ -34,6 +34,13 @@ Returns exactly what `turn` returns (`content`, `tool_calls` with `arguments` as
 - `{"type": "done", "attempt"}`: emitted once, just before return, for the successful attempt.
 
 No tool-call fragments are ever emitted; complete calls are only in the returned reply. **Mapping to the design (§5.4):** the design's `tool_call_complete` and `error` are produced by MSG-1's turn loop (one `tool_call_complete` per returned call; `error` from the raised exception), not by the router. The text deltas of the successful attempt concatenate to exactly its returned `content`.
+
+**The async interface callers use** (MSG-1's SSE endpoint):
+```python
+async def ai_chat.turn_stream_async(task, *, business_id, messages, tools=None, ..., cancel: asyncio.Event)
+        -> AsyncIterator[dict]   # yields the events above; the last item is {"type": "reply", "reply": reply}
+```
+It creates the `threading.Event` for the worker, starts `turn_stream` with `asyncio.to_thread`, and delivers events through an `asyncio.Queue` fed by `loop.call_soon_threadsafe`. It **waits on three things at once**: the next queued event, the worker finishing, and `cancel` (or the consuming task itself being cancelled). When `cancel` is set or the consumer is cancelled, it sets the worker's event, stops yielding, and raises `Cancelled` to the consumer **within 1 second**, before headers, during a stalled read, or with a close that fails, because it never waits for the worker to do so. The worker keeps running in its thread until its own timeouts end it (§5); its `finally` settles the attempt exactly once; any events it still emits go to a queue nobody reads and are dropped. Worker exceptions after a successful cancel are logged, not raised.
 
 **Threading:** `turn_stream` is synchronous and runs in a worker thread (as `turn` does today). `on_event` is called **in that worker thread**; an async consumer passes a callback that uses `loop.call_soon_threadsafe` to put events on an `asyncio.Queue` (a helper `ai_chat.queue_events(loop, queue)` is provided and tested). If `on_event` raises, it's logged and treated as a cancel.
 
@@ -80,7 +87,7 @@ A failure after streaming began is **never** treated as a `Rejected` (unbilled) 
 - **The guarantee is about the caller, not the socket.** Within 1 second of `cancel` being set, the caller is released: `queue_events` stops delivering events and the awaiting coroutine gets `Cancelled`. That holds whether the attempt is connecting, sending, waiting for headers or blocked in a read.
 - **The worker stops as soon as the transport lets it:** a watcher closes the stream or response when one exists (OpenAI stream `.close()`, httpx response `.close()`); if there is none yet (connecting, waiting for headers) or closing fails or doesn't unblock the read, the worker ends at the latest when the attempt's own timeouts expire (connect 10 s, each read 20 s). It then makes no further request, emits no further events (they're dropped), and **never** falls back to another provider.
 - Recording and settlement are in `finally` blocks, so every attempt that sent a request settles exactly once, however the worker ends; close failures are logged.
-- Tests: cancel before headers (caller released ≤ 1 s, worker ends by the timeout, settled once); cancel during a stalled read with a `.close()` that raises and one that doesn't unblock; the watcher and worker threads have both ended at the end of each test.
+- Tests, **through `turn_stream_async`** (no test-only cancel path): cancel before headers (consumer gets `Cancelled` ≤ 1 s, worker ends by the timeout, settled once); cancel during a stalled read with a `.close()` that raises and one that doesn't unblock; consumer task cancelled instead of the event; at each test's end the watcher and worker threads have ended and no event was delivered after `Cancelled`.
 
 ## 6 · Acceptance criteria
 
@@ -89,7 +96,7 @@ A failure after streaming began is **never** treated as a `Rejected` (unbilled) 
 - [ ] Every row of §4 holds.
 - [ ] §3.1: premature EOF after syntactically valid arguments, missing id or name, duplicate index, array/scalar arguments, and a failure after one call's fragments finished all fail the attempt with no call returned.
 - [ ] §3.2: cancel after `message_start`, failure after an intermediate `message_delta`, cumulative updates not double-counted, OpenAI's empty-choices usage chunk read, interruption before it → worst estimate.
-- [ ] §5: cancel within 1 s on a stalled stream; callback exception → cancel; close failure → still settled once.
+- [ ] §2/§5 through `turn_stream_async`: `Cancelled` within 1 s before headers and on a stalled stream (close raising, close ineffective); consumer-task cancellation; no events after `Cancelled`; callback exception → cancel; settled once in every case.
 - [ ] `turn`, its callers and all existing tests are unchanged (`git diff` shows no change to `turn`'s body beyond shared helpers extracted with identical behaviour).
 
 ## 7 · Required tests
@@ -124,6 +131,12 @@ A failure after streaming began is **never** treated as a `Rejected` (unbilled) 
 |---|---|
 | 1 Cancel before a stream exists | §5: the 1-second bound is the caller's release; the worker ends by the attempt's timeouts at worst, never falls back, settles once; tests for before-headers and failing/ineffective close |
 | 2 Missing usage on a completed reply | §4: success and text-only truncation bill final usage if complete, else worst (estimated), and keep the reply |
+
+### Codex packet review 3
+
+| Finding | Answer |
+|---|---|
+| 1 No interface behind the caller guarantee | §2: `turn_stream_async` races events, worker completion and cancel; releases the consumer within 1 s without waiting for the worker; tests through it |
 
 ## Completion evidence (filled in by the builder)
 
