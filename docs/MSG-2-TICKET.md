@@ -141,4 +141,4 @@ scripts/rls-local.sh test
 ## Completion evidence (filled in by the builder)
 
 - `./check.sh full` output:
-- Status: proposed
+- Status: approved (Codex packet review 5)
