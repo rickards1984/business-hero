@@ -84,7 +84,12 @@ Sources: [deprecations](https://developers.openai.com/api/docs/deprecations), [t
 .venv/bin/python -m pytest backend/tests/test_hk3_model_retirement.py backend/tests/test_voice_mig.py -v
 ```
 
-Then, on staging after merge (Mike, with Claude's steps): one Aria voice reply played aloud, one receptionist voice preview, one test call to the staging receptionist with its transcript checked.
+Then, on staging after merge (Mike, with Claude's steps): play a short Aria
+reply and a ~4,000-character reply aloud; record the long reply's character
+count, elapsed time and whether playback completes. Preview every receptionist
+preset, including `nova_american`; make one staging test call with that preset
+and check its transcript. Read aloud "What's 2 + 2?" and confirm it is read,
+not answered. These provider/audio behaviour checks are not proved by check.sh.
 
 ## Likely files
 
@@ -105,7 +110,8 @@ Claude Code remains the independent reviewer; nothing is committed or pushed.
   snapshot evaluates its existing payload expression without starting a call.
 - `speak` and `voice_preview` use `gpt-realtime-2.1-mini` via the shared router
   and `services/speech.py`. One text item is read verbatim, audio deltas become
-  mono PCM16/24 kHz WAV, and each connection has a 30-second deadline. Failed,
+  mono PCM16/24 kHz WAV. Connection and session setup each have a 30-second
+  deadline; audio streaming gets `min(300, 30 + len(text) * 0.06)` seconds. Failed,
   incomplete, empty or malformed audio fails honestly. Connections close on
   success, failure, cancellation and timeout.
 - Previews resolve presets with the same `resolve_preset` path as live call
@@ -118,7 +124,7 @@ Claude Code remains the independent reviewer; nothing is committed or pushed.
   `audio/wav`. Source search found no frontend `/v1/tts` caller. The two preview
   UIs use Blob object URLs (`ReceptionistTab.tsx:292`,
   `AdminOnboardingWizard.tsx:245`); no frontend MIME assumption needed changing.
-- Successful and failed connected speech attempts record modality-specific
+- Successful and failed speech attempts after sending the text item record modality-specific
   costs in the existing voice ledger. Missing usage uses a conservative
   estimate; cached tokens use the ordinary rate. Unpriced speech is refused
   before connecting. The transcription minute price is explicit and covered
@@ -239,7 +245,7 @@ rather than answered and WAV audio plays. The full check cannot prove browser
 playback, verbatim model obedience, accent quality or provider support for
 Nova. No staging or production call was triggered by the builder.
 
-- Status: in review
+- Status: approved (Claude Code review 1, after fixes)
 
 ### Builder escalation — 27 Nov 2026 (AGENTS.md §8)
 
@@ -376,28 +382,39 @@ is needed to commit. The ticket edit remains unstaged; no commit or push occurre
 - **Staging check added:** a `nova_american` preview, and one staging call on it. If either fails, that's a separate ticket to retire the preset (Mike's decision), not part of VOICE-MIG.
 - Builder: write tests and code now. Don't commit (the sandbox can't write the shared Git metadata); leave changes in the worktree and Claude Code commits them.
 
-### Review 1 fixes — blocked by ticket conflict (27 Nov 2026)
+### Review 1 fixes (27 Nov 2026)
 
-**Status: blocked.** Mike instructed the builder to stop and record any
-conflict between a review change and this ticket. Review 1 finding 1 requires
-an audio-stream deadline of `min(300, 30 + len(text) * 0.06)` seconds, retaining
-30 seconds for connection/session setup. Step 0 decision 2 explicitly requires
-"a 30-second timeout" for collecting audio until `response.done`; the existing
-Completion evidence likewise describes a 30-second deadline. At 4,096
-characters the review requires 275.76 seconds, so these requirements conflict.
-The later escalation resolution concerns voices only and does not amend this
-deadline. The requested change serves North Star P3 / Phase 2 and stability,
-but needs the ticket's timeout decision amended before implementation proceeds.
+All four findings in `audits/VOICE-MIG-CLAUDE-CODE-REVIEW-1.md` addressed under
+the amended timeout decision. Serves North Star P3 / Phase 2, P7 and correctness.
 
-**Review 1 fixes:** none applied; stopped at finding 1 as instructed. Findings
-2–4 remain pending. No implementation or regression tests changed, and no
-commit or push performed. The earlier verification above describes the
-pre-review implementation, not repaired code. Full-check output for this
-blocked review pass will be recorded below.
+1. Separate 30-second connection and session-setup deadlines; stream deadline
+   `min(300, 30 + len(text) * 0.06)`. Regression tests observe 30.3 seconds for
+   five characters, 275.76 for 4,096, and the 300-second cap. Staging checklist
+   now requires timing a ~4,000-character read-aloud.
+2. No ledger entry before the text item is sent. Session rejection, setup
+   timeout and cancellation are uncharged; failures after sending the item
+   retain conservative costing. Preview retry expectations updated accordingly.
+3. `_assert_ai_access` returns the gated business (None for platform admins);
+   `/v1/tts` passes its ID through the router. Tests exercise the real helper,
+   endpoint and SQLite ledger, verifying business attribution and admin platform
+   attribution without changing access enforcement.
+4. Kept `max_output_tokens: "inf"` and corrected the comment, using the review's
+   alternative: GA integer caps only reach 4,096; the model's finite 32,000-token
+   limit justifies the unknown-usage cost bound. The existing full-output-capacity
+   regression remains meaningful and passes.
 
-**Blocked-pass verification:** `./check.sh full` (executable worktree
-`.venv/bin/python`, Python 3.12.14), exit 0. This verifies the existing build;
-it does not resolve the review findings. `git diff --check` is clean.
+**Tests first:** updated/new regression cases failed before implementation:
+`10 failed, 69 passed` in `test_voice_mig.py` (2.64s). The full-output-capacity
+regression already passed because finding 4 is a comment correction.
+
+**Focused verification:** `.venv/bin/python -m pytest backend/tests/test_hk3_model_retirement.py backend/tests/test_voice_mig.py -q`:
+`135 passed, 24 warnings in 2.60s`. All provider traffic mocked.
+
+**Independent review:** a separate read-only Codex reviewer found no defects in
+the code/test diff. Claude Code remains the ticket reviewer.
+
+**Review 1 full verification:** `./check.sh full`, using the executable
+worktree `.venv/bin/python` (Python 3.12.14), exited 0. Output (trailing whitespace removed):
 
 ```text
 ------------------------------------------------------------
@@ -435,7 +452,7 @@ it does not resolve the review findings. `git diff --check` is clean.
             rows = dbapi_cursor.fetchall()
 
         -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-        5746 passed, 399 skipped, 125844 warnings, 220 subtests passed in 169.88s (0:02:49)
+        5754 passed, 399 skipped, 125854 warnings, 220 subtests passed in 172.02s (0:02:52)
   PASS  pytest
 ------------------------------------------------------------
   PREFLIGHT (deploy traps)
@@ -466,5 +483,6 @@ it does not resolve the review findings. `git diff --check` is clean.
 ------------------------------------------------------------
 ```
 
-**Cleanup:** removed check-created `data.db`; no `data.db` remains in
-the worktree. No behaviour to click-test changed in this blocked pass.
+**Cleanup:** removed test-created `data.db`; no `data.db` remains in the
+worktree. `git diff --check` is clean. No commit or push performed. Provider
+playback and timing remain staging checks as specified under Verification.

@@ -25,3 +25,13 @@ Reviewed the uncommitted Codex build in `~/dev/bh2-VOICE-MIG` (on 4980ff0), agai
    Change: either send the finite `MAX_OUTPUT_TOKENS` (preferred: it matches the cost bound) or correct the comment and the cost bound's justification. Keep `test_long_text_can_use_the_models_full_output_capacity` meaningful.
 
 Not blocking, for the staging checks after merge: an Aria reply read aloud (short and ~4,000 characters), each receptionist preset preview including `nova_american`, a staging test call with its transcript checked (gpt-transcribe in a server-VAD session), and a read-aloud of "What's 2 + 2?" that must be read, not answered.
+
+## Re-review after the fixes (Claude Code, 27 Nov 2026): APPROVE
+
+All four findings fixed as asked, tests first:
+1. Connect and session setup keep 30 s each; the audio stream gets `min(300, 30 + 0.06 × characters)` (ticket amended to match).
+2. Nothing is recorded unless the text item was sent (`if attempted:`); after that, the conservative bound stays.
+3. `_assert_ai_access` returns the business and `/v1/tts` passes `business_id` (None for platform admins).
+4. The comment now explains the `"inf"` session cap and why 32,000 tokens stays the cost bound.
+
+`./check.sh full` run by the reviewer: green, 5,755 passed, 398 skipped. Remaining verification is on staging after merge (the ticket's staging checks).

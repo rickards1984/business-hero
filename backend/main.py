@@ -2513,6 +2513,7 @@ def _assert_ai_access(session, user_id, requested_business_id, feature_name):
         select(Business).where(Business.id == business_ctx.id)
     ).first()
     assert_feature_access(business, feature_name)
+    return business
 
 
 @app.post("/v1/tts", tags=["Assistant"])
@@ -2533,7 +2534,7 @@ async def text_to_speech(
     user = await verify_supabase_token(token)
 
     # DECISION 3: no AI for a read-only business. TTS spends money per call.
-    await run_in_threadpool(_assert_ai_access, session, user.id, None, "aria_voice")
+    business = await run_in_threadpool(_assert_ai_access, session, user.id, None, "aria_voice")
     
     try:
         data = await request.json()
@@ -2551,7 +2552,8 @@ async def text_to_speech(
         if not openai_api_key:
             raise HTTPException(status_code=500, detail="OpenAI API key not configured")
         
-        audio = await ai_router.speech("speak", text, voice=voice)
+        audio = await ai_router.speech("speak", text, voice=voice,
+                                       business_id=business.id if business is not None else None)
 
         # Return audio as base64
         audio_base64 = base64.b64encode(audio).decode('utf-8')

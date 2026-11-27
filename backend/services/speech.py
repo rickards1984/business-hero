@@ -16,7 +16,9 @@ from services import ai_costs, profit_guard
 
 TIMEOUT_SECONDS = 30
 # gpt-realtime-2.1-mini model page, 27 Nov 2026. GA accepts integer caps
-# only up to 4096; use its finite model maximum for longer read-aloud text.
+# only up to 4096, so the session sends "inf" for long read-alouds. That
+# removes the session cap, not the model limit: its 32,000-token maximum
+# remains the conservative output bound when response usage is unavailable.
 MAX_OUTPUT_TOKENS = 32_000
 MAX_AUDIO_BYTES = 24_000 * 2 * 300  # bounded memory even for unexpectedly fast output
 VOICES = frozenset(('alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse', 'marin', 'cedar'))
@@ -47,6 +49,7 @@ async def synthesize(model: str, text: str, *, voice: str, instructions: str = '
                 additional_headers={'Authorization': f'Bearer {key}'},
                 open_timeout=TIMEOUT_SECONDS, close_timeout=2,
             )
+        async with asyncio.timeout(TIMEOUT_SECONDS):
             await ws.send(json.dumps({'type': 'session.update', 'session': {
                 'type': 'realtime', 'model': model, 'output_modalities': ['audio'],
                 'instructions': prompt, 'max_output_tokens': 'inf',
@@ -60,6 +63,7 @@ async def synthesize(model: str, text: str, *, voice: str, instructions: str = '
                     raise RuntimeError('OpenAI rejected speech session')
                 if event.get('type') == 'session.updated':
                     break
+        async with asyncio.timeout(min(300, 30 + len(text) * 0.06)):
             await ws.send(json.dumps({'type': 'conversation.item.create', 'item': {
                 'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': text}],
             }}))
@@ -88,13 +92,13 @@ async def synthesize(model: str, text: str, *, voice: str, instructions: str = '
             wav.writeframes(pcm)
         return out.getvalue()
     finally:
-        # Count unsuccessful connected attempts conservatively too. No SDK hook
+        # Count attempts after the text item was sent, including failures. No SDK hook
         # sees these requests. Both cleanup and recording run on cancellation.
         try:
             if ws is not None:
                 await ws.close()
         finally:
-            if ws is not None or attempted:
+            if attempted:
                 charge = ai_costs.speech_cost(model, usage,
                     input_bound=len((prompt + text).encode('utf-8')) + 256,
                     output_bound=MAX_OUTPUT_TOKENS)

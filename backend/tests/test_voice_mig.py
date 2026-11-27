@@ -80,8 +80,9 @@ def transport(monkeypatch):
         sockets.append(sock)
         return sock
     monkeypatch.setattr(speech.websockets, 'connect', connect)
+    real_record = profit_guard.record_realtime_speech
     monkeypatch.setattr(profit_guard, 'record_realtime_speech', lambda **kw: recorded.append(kw))
-    return SimpleNamespace(speech=speech, sockets=sockets, recorded=recorded)
+    return SimpleNamespace(speech=speech, sockets=sockets, recorded=recorded, real_record=real_record)
 
 
 @pytest.mark.parametrize('voice,expected', [('alloy','alloy'), ('echo','echo'), ('fable','ballad'),
@@ -110,7 +111,7 @@ def test_failures_close_socket_and_record_attempt(transport, monkeypatch, failur
     from services import ai_router
     ev = {'error': [{'type': 'error', 'error': {'message': 'failed'}}], 'failed': events('failed'),
           'empty': [events()[-1]], 'timeout': [TimeoutError()], 'cancelled': [asyncio.CancelledError()]}[failure]
-    sock = Socket(ev)
+    sock = Socket(ev if failure == 'failed' else [{'type': 'session.updated'}] + ev)
     monkeypatch.setattr(transport.speech.websockets, 'connect', AsyncMock(return_value=sock))
     with pytest.raises((RuntimeError, TimeoutError, asyncio.CancelledError)):
         asyncio.run(ai_router.speech('speak', 'hello', voice='nova'))
@@ -123,7 +124,7 @@ def test_preview_retries_without_mapping_or_losing_accent(transport, monkeypatch
     sockets = [Socket([{'type': 'error'}]), Socket(events())]
     monkeypatch.setattr(transport.speech.websockets, 'connect', AsyncMock(side_effect=sockets))
     asyncio.run(ai_router.speech('voice_preview', 'Hello', voice='nova', instructions='British accent'))
-    assert len(transport.recorded) == 2
+    assert len(transport.recorded) == 1
     for sock in sockets:
         session = sock.sent[0]['session']
         assert session['audio']['output']['voice'] == 'nova'
@@ -220,7 +221,7 @@ def test_preview_failure_is_not_cached_and_unavailable_voice_not_mapped(transpor
     response = client.post(f'{api.router.prefix}/voice-preview', json={'voice_preset_id': 'nova_american'})
     assert response.status_code == 500
     assert sock.sent[0]['session']['audio']['output']['voice'] == 'nova'
-    assert len(transport.recorded) == 2
+    assert not transport.recorded
 
 
 @pytest.fixture
@@ -232,12 +233,14 @@ def tts_client(monkeypatch):
     monkeypatch.setattr(limiter, 'enabled', False)
     monkeypatch.setattr(main, 'verify_supabase_token', AsyncMock(return_value=SimpleNamespace(id='test-user')))
     access = []
+    real_ai_access = main._assert_ai_access
     monkeypatch.setattr(main, '_assert_ai_access', lambda *a: access.append(a))
     app = FastAPI()
     app.add_api_route('/v1/tts', main.text_to_speech, methods=['POST'])
     app.dependency_overrides[main.get_access_token] = lambda: 'test-token'
     app.dependency_overrides[main.get_session] = lambda: None
     with TestClient(app) as client:
+        client.real_ai_access = real_ai_access
         yield client, access
 
 
@@ -322,7 +325,7 @@ def test_real_deadline_closes_a_silent_socket(transport, monkeypatch):
     monkeypatch.setattr(transport.speech.websockets, 'connect', AsyncMock(return_value=sock))
     with pytest.raises(TimeoutError):
         asyncio.run(ai_router.speech('speak', 'Hello', voice='nova'))
-    assert sock.closed and transport.recorded[0]['estimated']
+    assert sock.closed and not transport.recorded
 
 
 def test_audio_deltas_are_joined_in_order(transport, monkeypatch):
@@ -343,3 +346,70 @@ def test_every_retired_speech_choice_is_refused_by_admin_and_routing(monkeypatch
     monkeypatch.setattr(ai_models, '_choices', lambda: {task: [('openai', old)]})
     assert ai_models.why_unusable(task, 'openai', old) is not None
     assert ai_models.openai_models(task) == [MINI]
+
+
+@pytest.mark.parametrize('length,deadline', [(5, 30.3), (4096, 275.76), (5000, 300)])
+def test_separate_connection_setup_and_text_scaled_stream_deadlines(transport, monkeypatch, length, deadline):
+    from services import ai_router
+    deadlines = []
+    real_timeout = asyncio.timeout
+    def capture_timeout(seconds):
+        deadlines.append(seconds)
+        return real_timeout(seconds)
+    monkeypatch.setattr(asyncio, 'timeout', capture_timeout)
+    asyncio.run(ai_router.speech('speak', 'a' * length, voice='nova'))
+    assert deadlines == pytest.approx([30, 30, deadline])
+
+
+@pytest.mark.parametrize('failure', [RuntimeError('rejected'), TimeoutError(), asyncio.CancelledError()])
+def test_session_setup_failure_is_not_billable(transport, monkeypatch, failure):
+    from services import ai_router
+    sock = Socket([failure])
+    monkeypatch.setattr(transport.speech.websockets, 'connect', AsyncMock(return_value=sock))
+    with pytest.raises(type(failure)):
+        asyncio.run(ai_router.speech('speak', 'Hello', voice='nova'))
+    assert sock.closed
+    assert [event['type'] for event in sock.sent] == ['session.update']
+    assert not transport.recorded
+
+
+@pytest.mark.parametrize('admin', [False, True])
+def test_tts_ledger_uses_access_resolved_business(transport, tts_client, tmp_path, monkeypatch, admin):
+    import main
+    from sqlalchemy import create_engine, text
+    from services import profit_guard
+    # Exercise the real access helper as well as the endpoint and ledger writer.
+    client, _ = tts_client
+    monkeypatch.setattr(main, '_assert_ai_access', client.real_ai_access)
+    monkeypatch.setattr(profit_guard, 'record_realtime_speech', transport.real_record)
+    monkeypatch.setenv('OPENAI_API_KEY', 'test-key')
+    monkeypatch.setattr(ai_models, '_choices', lambda: {})
+    from rate_limiting import limiter
+    monkeypatch.setattr(limiter, 'enabled', False)
+    monkeypatch.setattr(main, 'verify_supabase_token', AsyncMock(return_value=SimpleNamespace(id='test-user')))
+    monkeypatch.setattr(main, 'is_platform_admin_user', lambda *a: admin)
+    business = SimpleNamespace(id='resolved-business')
+    monkeypatch.setattr(main, 'get_business_for_user', lambda *a, **kw: business)
+    monkeypatch.setattr(main, 'assert_feature_access', lambda *a: None)
+    session = SimpleNamespace(exec=lambda *a: SimpleNamespace(first=lambda: business))
+    client.app.dependency_overrides[main.get_session] = lambda: session
+    monkeypatch.setattr(transport.speech.websockets, 'connect', AsyncMock(return_value=Socket(events())))
+    engine = create_engine('sqlite:///' + str(tmp_path / 'ledger.sqlite'))
+    with engine.begin() as conn:
+        conn.execute(text('CREATE TABLE usage_meters (business_id TEXT, meter TEXT, period TEXT, value REAL, '
+                          'updated_at TEXT, PRIMARY KEY (business_id, meter, period))'))
+    monkeypatch.setattr(profit_guard, '_engine', lambda: engine)
+    monkeypatch.setattr(profit_guard, 'check_after_record', lambda *a: None)
+    with engine.begin() as conn:
+        conn.execute(text('CREATE TABLE platform_meters (meter TEXT, period TEXT, value REAL, '
+                          'updated_at TEXT, PRIMARY KEY (meter, period))'))
+    assert main._assert_ai_access(session, 'test-user', None, 'aria_voice') is (None if admin else business)
+    response = client.post('/v1/tts', json={'text': 'Hello'})
+    assert response.status_code == 200, response.text
+    with engine.connect() as conn:
+        table = 'platform_meters' if admin else 'usage_meters'
+        rows = conn.execute(text(f"SELECT value FROM {table} WHERE meter = 'ai_pence'")).all()
+        businesses = conn.execute(text('SELECT DISTINCT business_id FROM usage_meters')).scalars().all()
+    assert len(rows) == 1
+    assert businesses == ([] if admin else [business.id])
+    assert rows[0][0] > 0
