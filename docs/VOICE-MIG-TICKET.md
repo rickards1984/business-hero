@@ -94,4 +94,139 @@ Then, on staging after merge (Mike, with Claude's steps): one Aria voice reply p
 
 - Step 0 findings with links and the date read:
 - `./check.sh full` output:
-- Status: proposed
+- Status: in progress
+
+### Builder escalation — 27 Nov 2026 (AGENTS.md §8)
+
+Stopped before writing tests or implementation: repository evidence conflicts
+with decision 5's premise that all live receptionist voices already exist in
+Realtime. This work serves North Star P3 / Phase 2 (voice), but cannot meet both
+preview/call parity and the prohibition on changing live receptionist voices
+for the Nova preset under the recorded Step 0 findings.
+
+Evidence:
+
+- `backend/services/voice_presets.py:163–171`: `nova_american` is an active,
+  verified preset whose `base_voice` is `nova`. Nova is also listed in
+  `KNOWN_STABLE_REALTIME_VOICES` at line 27.
+- `backend/receptionist_api.py:1190–1191,1293`: live call setup resolves the
+  preset and returns its base voice unchanged.
+- `backend/receptionist_call_handler.py:776,866`: the handler takes that voice
+  and sends it in `session.audio.output.voice`.
+- Step 0 says Nova is unavailable in Realtime; decision 4 maps Nova to Shimmer
+  in the new speech module. Consequently Nova's preview would use Shimmer
+  while its live call would still request Nova.
+
+Decision needed from Mike: explicitly accept the Nova preview/live-call mismatch
+for this ticket and defer the live preset repair, or authorize a scoped change
+to the live Nova preset/voice mapping and amend the session snapshot exception
+and the live-voice non-goal accordingly. The builder has not selected either
+option or changed the approved model names/session fields.
+
+Read-only checks also found no `/v1/tts` caller in the current frontend source.
+Both preview UIs (`ReceptionistTab.tsx:291–293` and
+`AdminOnboardingWizard.tsx:244–246`) play the response Blob through an object
+URL, so they already respect the returned MIME type.
+
+The ticket's outstanding price confirmation was resolved: OpenAI's
+[pricing page](https://developers.openai.com/api/docs/pricing), read 27 Nov
+2026, lists `gpt-realtime-2.1-mini` text input/output at $0.60/$2.40 per million
+tokens and audio input/output at $10/$20 per million. No provider call was made.
+
+Only this ticket was edited. No implementation or required migration tests
+have been written; this is not ready for review. No push or deployment.
+
+### Verification of the documentation-only escalation
+
+`./check.sh full` used the executable `.venv/bin/python` selected by the script.
+This verifies the unchanged application baseline, not the unimplemented migration.
+No behavioural click test applies to this documentation-only change.
+
+```text
+------------------------------------------------------------
+  FRONTEND
+------------------------------------------------------------
+  PASS  tsc --noEmit
+  SKIP  eslint  (no lint script in package.json)
+------------------------------------------------------------
+  BACKEND
+------------------------------------------------------------
+  PASS  python syntax (py_compile)
+        All checks passed!
+  PASS  ruff
+            now = datetime.utcnow()
+
+        backend/tests/test_plan_enforcement.py::test_admin_exception_requires_platform_admin_not_paid_plan[True-whatsapp_briefing_api-route1-PUT]
+          /Users/michaelrickards/dev/bh2-VOICE-MIG/backend/whatsapp_briefing_api.py:678: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+            now = datetime.utcnow().isoformat()
+
+        backend/tests/test_stripe_webhook_correctness.py: 48 warnings
+          /Users/michaelrickards/dev/bh2-VOICE-MIG/backend/main.py:1209: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+            business.last_stripe_event_at = datetime.utcnow()
+
+        backend/tests/test_stripe_webhook_correctness.py::TestCheckoutIsDeduplicatedToo::test_a_replayed_checkout_applies_once
+        backend/tests/test_stripe_webhook_correctness.py::TestCheckoutIsDeduplicatedToo::test_a_checkout_is_recorded_in_the_audit_table
+          /Users/michaelrickards/dev/bh2-VOICE-MIG/backend/main.py:1100: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+            business.last_stripe_event_at = datetime.utcnow()
+
+        backend/tests/test_tenant_isolation_backend_path.py: 55 warnings
+          /Users/michaelrickards/dev/business-hero-2/.venv/lib/python3.12/site-packages/sqlalchemy/engine/cursor.py:1201: DeprecationWarning: The default date converter is deprecated as of Python 3.12; see the sqlite3 documentation for suggested replacement recipes
+            rows = dbapi_cursor.fetchall()
+
+        backend/tests/test_tenant_isolation_backend_path.py: 60 warnings
+          /Users/michaelrickards/dev/business-hero-2/.venv/lib/python3.12/site-packages/sqlalchemy/engine/cursor.py:1201: DeprecationWarning: The default timestamp converter is deprecated as of Python 3.12; see the sqlite3 documentation for suggested replacement recipes
+            rows = dbapi_cursor.fetchall()
+
+        -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+        5668 passed, 399 skipped, 125833 warnings, 220 subtests passed in 173.66s (0:02:53)
+  PASS  pytest
+------------------------------------------------------------
+  PREFLIGHT (deploy traps)
+------------------------------------------------------------
+
+        TRAP 1 — requirements.txt sync
+          PASS  every backend dep is present in root requirements.txt
+
+        TRAP 2 — trailing newline on requirements.txt
+          PASS  trailing newline present
+
+        TRAP 3 — repo location
+          PASS  repo is outside CloudStorage/Dropbox
+
+        TRAP 4 — create_all() RLS drift warning
+          PASS  no models.py changes on this branch
+                comparison base: origin/main
+
+        TRAP 5 — secret scan on staged/changed files
+          PASS  no secret patterns in changed files
+
+        PREFLIGHT PASSED — safe to push.
+
+  PASS  preflight
+------------------------------------------------------------
+  5 passed   0 failed   1 skipped
+  Green. Safe to proceed.
+------------------------------------------------------------
+```
+
+### Local commit blocked by workspace permissions
+
+The requested local commit was attempted on `ticket/VOICE-MIG` with message
+`docs(VOICE-MIG): record Nova preset escalation` and final trailer
+`Co-Authored-By: Codex <noreply@openai.com>`. `git add` failed before staging:
+
+```text
+fatal: Unable to create '/Users/michaelrickards/dev/business-hero-2/.git/worktrees/bh2-VOICE-MIG/index.lock': Operation not permitted
+```
+
+The worktree Git metadata is outside this session's writable roots; approval
+escalation is unavailable. A session with write access to that worktree metadata
+is needed to commit. The ticket edit remains unstaged; no commit or push occurred.
+
+### Escalation resolved (Claude Code, 27 Nov 2026), no change to live calls
+
+- **Previews use exactly the voice the live call would use** (the preset's `base_voice`, resolved by the same code path as call setup, `receptionist_api` ~1190), through the same Realtime API. There is **no** voice mapping for previews. Preview/call parity is then by construction: if `nova` works on calls (the code records it as confirmed on the realtime path, `KNOWN_STABLE_REALTIME_VOICES`, even though OpenAI's reference list omits it), it works in the preview; if it ever stops, the preview fails the same way and shows it.
+- **The nova→shimmer, onyx→cedar, fable→ballad mapping applies only to `/v1/tts`**, whose `voice` parameter came from the Speech API's list. (Codex found no current frontend caller of `/v1/tts`; keep its contract for other clients.)
+- **Live calls are unchanged** apart from the transcription model name, as the ticket requires. The `nova_american` preset isn't touched.
+- **Staging check added:** a `nova_american` preview, and one staging call on it. If either fails, that's a separate ticket to retire the preset (Mike's decision), not part of VOICE-MIG.
+- Builder: write tests and code now. Don't commit (the sandbox can't write the shared Git metadata); leave changes in the worktree and Claude Code commits them.
