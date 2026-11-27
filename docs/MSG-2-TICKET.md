@@ -1,6 +1,6 @@
-# MSG-2: rename the assistant (v3)
+# MSG-2: rename the assistant (v4)
 
-**ID** MSG-2 (design: `docs/MSG-1-DESIGN.md` §4.4, §6; Mike's decision 4, 27 Nov 2026). v2 answered Codex packet review 1; v3 answers packet review 2 (`audits/MSG-2-CODEX-PACKET-REVIEW-{1,2}.md`); §9 maps each finding.
+**ID** MSG-2 (design: `docs/MSG-1-DESIGN.md` §4.4, §6; Mike's decision 4, 27 Nov 2026). v2 answered Codex packet review 1; v3 answered packet review 2; v4 answers packet review 3 (`audits/MSG-2-CODEX-PACKET-REVIEW-{1,2,3}.md`); §9 maps each finding.
 **Goal** A business owner can give the assistant a name (default "Aria"). The persona stays one Aria (North Star **P3**); only the name she goes by changes, everywhere she is named.
 **North Star** P3 (one persona, renamed, not a new character), P8 (honest disclosure stays exactly as strong), P9 (the name is per business; no cross-tenant caching).
 **Dependencies** None for the backend. **Shared files with MSG-1:** `assistant_chat.py` (system prompt) and `realtime_voice.py`. MSG-2 lands first; MSG-1 rebases onto it. No migration (`business_settings.settings.assistant_name`, JSON).
@@ -53,6 +53,18 @@
 
 **Exempt:** stored history (past chat messages, transcripts, sent emails), code identifiers, file and component names.
 
+### 4a · Board-meeting prompt wording (`services/executive_meeting_prompts.py`)
+
+Every model-facing "Aria" becomes neutral, keeping its meaning; the identity sentence carries the name:
+- `:22` "You are Aria, the AI executive business advisor…" → "You are the AI executive business advisor…" (identity sentence first);
+- `:28` "Same Aria the owner knows from the rest of the product" → "The same assistant the owner knows from the rest of the product";
+- `:113` "Do not roleplay as anyone other than Aria." → "Do not roleplay as anyone other than yourself, under the name given above.";
+- `:143`, `:149` "[System note to Aria — …]" → "[System note to you — …]";
+- `:163`, `:229` (summary prompts) "Aria" → "the assistant" (transcripts label her by the meeting's snapshot name);
+- **Unchanged:** JSON field names (`aria_recommendation`), the `role="aria"` value, and code comments/docstrings (`:5`, `:8`, `:121`, `:238`, `:329–343`).
+
+Default and renamed snapshots assert exactly these differences.
+
 ## 5 · Timing
 
 - Takes effect on the next chat turn, next voice session, next meeting, next call and next draft. An **already-open** voice session or call keeps the name it started with.
@@ -64,7 +76,7 @@ v1 of this packet wrongly described the receptionist as saying it's automated at
 
 ## 7 · Acceptance criteria
 
-- [ ] With no name set, every surface in §4 is what it is today **except these permitted changes, and nothing else** (snapshot diffs asserted exactly): the identity sentence (with "Aria") added to the chat, voice, meeting and receptionist prompts; voice's two literal "Aria"s reworded as in §4; the receptionist's honest-answer line reworded as in §4; `assistant_name` added to `get_business_overview`'s output. Disclosure, authority and tool rules are unchanged.
+- [ ] With no name set, every surface in §4 is what it is today **except these permitted changes, and nothing else** (snapshot diffs asserted exactly): the identity sentence (with "Aria") added to the chat, voice, meeting and receptionist prompts; voice's two literal "Aria"s reworded as in §4; the meeting prompts' model-facing "Aria"s reworded as in §4a; the receptionist's honest-answer line reworded as in §4; `assistant_name` added to `get_business_overview`'s output. Disclosure, authority and tool rules are unchanged.
 - [ ] With "Max", every surface in §4 says "Max"; disclosure text is unchanged apart from the name.
 - [ ] The §2 authorisation table: only an active owner of this business can set or reset; everyone else 403.
 - [ ] A generic settings PUT (stale document, or omitting the key) never changes or removes the name; a rename never restores a revoked standing permission or changes any other protected key.
@@ -109,6 +121,12 @@ scripts/rls-local.sh test
 | 1 Prompt construction vs snapshots | §3 one `prompt_line` everywhere, the name never inside rule text; §7 lists the exact permitted default changes |
 | 2 Meeting identity | §4: snapshot in `prep_data.assistant_name` at meeting start; transcript labels and later turns use it; legacy → Aria; test |
 | 3 Read tool | §4: `get_business_overview` returns `assistant_name`; isolation test |
+
+### Codex packet review 3
+
+| Finding | Answer |
+|---|---|
+| 1 Meeting prompt wording | §4a lists each model-facing reference and its neutral wording; §7 permits exactly those; snapshots assert them. The design's receptionist line (§4.4) is corrected on PR #121 |
 | (design file absent from this branch) | The design is on PR #121 (`git show origin/ticket/MSG-1-messenger-design:docs/MSG-1-DESIGN.md`, §4.4) |
 
 ## Completion evidence (filled in by the builder)
