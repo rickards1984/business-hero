@@ -972,6 +972,31 @@ def test_whitespace_only_anthropic_arguments_are_refused(chat, monkeypatch, frag
     assert (reply.provider == "anthropic") is ok
 
 
+def test_async_a_reply_arriving_with_the_cancel_is_delivered(chat, monkeypatch):
+    """Code review 3: the queue's get and the cancel complete together."""
+    from services import ai_chat
+
+    async def main():
+        cancel = asyncio.Event()
+        real_wait = asyncio.wait
+
+        async def wait(fs, **kw):
+            done, pending = await real_wait(fs, **kw)
+            getters = [f for f in fs if f.done() and not f.cancelled() and isinstance(f.result(), dict)
+                       and f.result().get("type") == "reply"]
+            if getters:
+                cancel.set()                                          # the cancel lands in the same moment
+            return done, pending
+        monkeypatch.setattr(asyncio, "wait", wait)
+        out = []
+        async for e in ai_chat.turn_stream_async("chat", business_id="b1", messages=HI, cancel=cancel,
+                                                 openai_client=FakeOpenAI([oa_text("done")])):
+            out.append(e)
+        return out
+    events = asyncio.run(main())
+    assert events[-1]["type"] == "reply" and events[-1]["reply"].content == "done"
+
+
 # ------------------------------------------------------------ unchanged ---
 
 def test_turn_is_unchanged():

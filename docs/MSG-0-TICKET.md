@@ -145,4 +145,4 @@ A failure after streaming began is **never** treated as a `Rejected` (unbilled) 
 - Built by Claude; `turn` is pinned by a source hash taken from origin/main (`test_turn_is_unchanged`).
 - Code review 1 (`audits/MSG-0-CODEX-CODE-REVIEW-1.md`): all 8 findings fixed; §2 and §5 amended for the consumer-task cancellation and the commit point. 147 passed (stream + chat suites), three consecutive runs; mutation checks (no `accounted()`, usage before finish, no `finally` recording) each fail a test.
 - Deviation for review (now in §2): a cancelled consuming *task* gets its own `asyncio.CancelledError` (not `Cancelled`), so asyncio cancellation semantics hold; the worker is still stopped and settled once.
-- Status: approved (Codex packet review 4)
+- Status: packet approved (Codex packet review 4). **Code: 3 repair cycles used; escalated to Mike.** Code review 3 found one P2 (a reply and a cancel completing together dropped the reply). It is fixed in the last commit, with a regression test that fails without the fix, but it hasn't been re-reviewed: that needs Mike's OK for a fourth review.

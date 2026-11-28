@@ -1003,11 +1003,18 @@ async def turn_stream_async(task: str, *, cancel, **kwargs):
                     raise Cancelled()           # the worker ended without a reply (its consumer failed)
                 getter = asyncio.ensure_future(queue.get())
                 done, _ = await asyncio.wait({getter, cancelled, worker}, return_when=asyncio.FIRST_COMPLETED)
-                if getter not in done or cancel.is_set():
+                if getter not in done:
                     getter.cancel()
                     getter = None
                     continue
                 item, getter = getter.result(), None
+                if cancel.is_set():
+                    # Got an item in the same moment as the cancel (code review 3): a committed
+                    # reply is still the result; anything else is dropped.
+                    if isinstance(item, dict) and item.get("type") == "reply":
+                        yield item
+                        return
+                    continue
             else:
                 item = queue.get_nowait()
             if isinstance(item, tuple) and item and item[0] is _FAILED:
