@@ -516,3 +516,451 @@ def turn(task: str, *, business_id, messages: list, tools: Optional[list] = None
         reply.provider, reply.model = provider, model
         return reply
     raise ai_router.AllProvidersFailed("No AI provider could answer" + (f" (tried {', '.join(tried)})" if tried else ""))
+
+
+# ------------------------------------------------------------- streaming ---
+# MSG-0 (docs/MSG-0-TICKET.md): one round as `turn`, but the reply's text is
+# delivered as it is written. Same chain, failover, costing, reservations and
+# breaker as `turn`; `turn` itself is unchanged.
+
+CONNECT_TIMEOUT = 10.0      # §5: seconds to connect
+READ_TIMEOUT = 20.0         # §3: seconds without a chunk = a failed attempt
+_WATCH_POLL = 0.05
+
+
+class Cancelled(Exception):
+    """The caller cancelled the round. Nothing more is sent, and no other
+    provider is tried."""
+
+
+class _Attempt:
+    """One provider attempt's stream. The watcher closes it on cancel (§5);
+    `sent` is set just before the request goes, `began` once the provider
+    accepted it (a status 200 / a stream object)."""
+
+    def __init__(self, cancel):
+        import threading
+        self.cancel = cancel
+        self.done = threading.Event()
+        self.lock = threading.Lock()
+        self.handle = None
+        self.closed = False
+        self.sent = False
+        self.began = False
+
+    def attach(self, handle) -> None:
+        with self.lock:
+            self.handle = handle
+        self.began = True
+        if self.cancel.is_set():
+            self.close()
+
+    def close(self) -> None:
+        with self.lock:
+            handle, already = self.handle, self.closed
+            if handle is not None:
+                self.closed = True
+        if handle is None or already:
+            return
+        try:
+            handle.close()
+        except Exception:
+            logger.warning("[AI] closing a cancelled stream failed; the attempt ends at its timeout", exc_info=True)
+
+    def watch(self) -> None:
+        while not self.done.is_set():
+            if self.cancel.wait(_WATCH_POLL):
+                self.close()
+                return
+
+
+def _stream_timeout(timeout):
+    import httpx
+    return httpx.Timeout(timeout, connect=CONNECT_TIMEOUT, read=READ_TIMEOUT)
+
+
+def _complete_call(provider, call, usage):
+    """§3.1: a returned call has an id, a name and object arguments, re-serialised."""
+    if not call.get("id") or not call.get("name"):
+        raise ai_router.ProviderError(f"{provider}: a tool call came without its id or name", usage=usage)
+    raw = "".join(call.get("arguments") or []).strip()
+    try:
+        value = json.loads(raw) if raw else {}
+    except ValueError as exc:
+        raise ai_router.ProviderError(f"{provider}: a tool call's arguments are not JSON", usage=usage) from exc
+    if not isinstance(value, dict):
+        raise ai_router.ProviderError(f"{provider}: a tool call's arguments are not an object", usage=usage)
+    return {"id": call["id"], "name": call["name"], "arguments": json.dumps(value)}
+
+
+def _openai_stream(provider, model, messages, tools, timeout, client_factory, attempt, emit):
+    """OpenAI or xAI with stream=True (§3). Returns (reply, usage), usage only
+    when final (§3.2); a failure carries usage only when final."""
+    if client_factory is None:
+        from openai import OpenAI as client_factory
+    client = client_factory(api_key=os.environ[ai_models.KEYS[provider]], base_url=ai_router.BASE_URLS.get(provider),
+                            timeout=_stream_timeout(timeout), max_retries=0)
+    request = {"model": model, "messages": messages, "stream": True, "stream_options": {"include_usage": True}}
+    if tools:
+        request.update(tools=tools, tool_choice="auto")
+    if provider == "openai":                    # the same limit, in the same form, as `turn`
+        request.update(ai_models.chat_params(model, max_tokens=OUTPUT_TOKENS))
+    else:
+        request["max_tokens"] = OUTPUT_TOKENS
+    from services import profit_guard
+    text, calls, ids = [], {}, {}
+    finish = usage = None
+    with profit_guard.accounted():              # recorded here, never also by the SDK hook
+        attempt.sent = True
+        try:
+            stream = client.chat.completions.create(**request)
+        except Exception as exc:
+            kind = Rejected if _status_of(exc) in REJECTED_STATUSES else ai_router.ProviderError
+            raise kind(f"{provider}: {type(exc).__name__}") from exc
+        attempt.attach(stream)
+        try:
+            for chunk in stream:
+                if attempt.cancel.is_set():
+                    break
+                choices = getattr(chunk, "choices", None) or []
+                if not choices and getattr(chunk, "usage", None) is not None:
+                    usage = chunk.usage
+                for choice in choices:
+                    delta = getattr(choice, "delta", None)
+                    piece = getattr(delta, "content", None)
+                    if piece:
+                        text.append(piece)
+                        emit(piece)
+                    for part in getattr(delta, "tool_calls", None) or []:
+                        index = getattr(part, "index", None)
+                        call = calls.setdefault(index, {"id": "", "name": "", "arguments": []})
+                        new_id = getattr(part, "id", None)
+                        if new_id:
+                            if call["id"] and call["id"] != new_id:
+                                raise ai_router.ProviderError(f"{provider}: two tool calls share an index")
+                            if ids.get(new_id, index) != index:
+                                raise ai_router.ProviderError(f"{provider}: two tool calls share an id")
+                            call["id"], ids[new_id] = new_id, index
+                        fn = getattr(part, "function", None)
+                        if getattr(fn, "name", None):
+                            call["name"] += fn.name
+                        if getattr(fn, "arguments", None):
+                            call["arguments"].append(fn.arguments)
+                    if getattr(choice, "finish_reason", None):
+                        finish = choice.finish_reason
+        except ai_router.ProviderError:
+            raise
+        except Exception as exc:
+            raise ai_router.ProviderError(f"{provider}: the stream failed ({type(exc).__name__})") from exc
+    if attempt.cancel.is_set():
+        raise Cancelled()
+    final = usage if (finish is not None and usage is not None) else None
+    if finish is None:
+        raise ai_router.ProviderError(f"{provider}: the stream ended before the reply did")
+    out = [_complete_call(provider, calls[i], final) for i in sorted(calls, key=lambda i: (i is None, i or 0))]
+    truncated = finish == "length"
+    if truncated and out:
+        raise Truncated(f"{provider}: a tool call was cut off at the output limit", usage=final)
+    return SimpleNamespace(content="".join(text), tool_calls=out, truncated=truncated), final
+
+
+def _sse(lines, provider):
+    for line in lines:
+        if not line or not line.startswith("data:"):
+            continue
+        try:
+            event = json.loads(line[5:].strip())
+        except ValueError as exc:
+            raise ai_router.ProviderError(f"{provider}: a malformed stream event") from exc
+        if isinstance(event, dict):
+            yield event
+
+
+def _anthropic_stream(provider, model, messages, tools, timeout, _client_factory, attempt, emit):
+    """Claude with "stream": true (§3). Input usage from message_start, output
+    from the LAST message_delta (cumulative, never summed), final only when
+    message_stop follows (§3.2)."""
+    body = dict(to_anthropic(messages, tools), model=model, max_tokens=OUTPUT_TOKENS, stream=True)
+    attempt.sent = True
+    try:
+        response = _http.stream(ai_router.ANTHROPIC_URL, json=body, timeout=_stream_timeout(timeout), headers={
+            "x-api-key": os.environ[ai_models.KEYS[provider]], "anthropic-version": "2023-06-01",
+            "content-type": "application/json"})
+    except Exception as exc:
+        raise ai_router.ProviderError(f"{provider}: {type(exc).__name__}") from exc
+    attempt.attach(response)
+    if response.status_code != 200:
+        try:
+            response.close()
+        except Exception:
+            logger.warning("[AI] closing a refused stream failed", exc_info=True)
+        attempt.began = False                   # refused before any chunk
+        kind = Rejected if response.status_code in REJECTED_STATUSES else ai_router.ProviderError
+        raise kind(f"{provider}: HTTP {response.status_code}")
+    blocks, input_tokens, output_tokens, stop_reason = {}, None, None, None
+    delta_usage = stopped = False
+    try:
+        for event in _sse(response.iter_lines(), provider):
+            if attempt.cancel.is_set():
+                break
+            kind = event.get("type")
+            if kind == "message_start":
+                input_tokens = ((event.get("message") or {}).get("usage") or {}).get("input_tokens")
+            elif kind == "content_block_start":
+                index, block = event.get("index"), event.get("content_block") or {}
+                if index in blocks:
+                    raise ai_router.ProviderError(f"{provider}: two content blocks share an index")
+                if block.get("type") == "tool_use":
+                    blocks[index] = {"type": "tool", "id": str(block.get("id") or ""),
+                                     "name": str(block.get("name") or ""), "arguments": [], "stopped": False}
+                else:
+                    blocks[index] = {"type": block.get("type"), "text": [], "stopped": False}
+                    if block.get("text"):
+                        blocks[index]["text"].append(block["text"])
+                        emit(block["text"])
+            elif kind == "content_block_delta":
+                block, delta = blocks.get(event.get("index")), event.get("delta") or {}
+                if block is None or block["stopped"]:
+                    raise ai_router.ProviderError(f"{provider}: a delta for no open block")
+                if delta.get("type") == "text_delta" and block["type"] == "text":
+                    block["text"].append(str(delta.get("text") or ""))
+                    emit(str(delta.get("text") or ""))
+                elif delta.get("type") == "input_json_delta" and block["type"] == "tool":
+                    block["arguments"].append(str(delta.get("partial_json") or ""))
+            elif kind == "content_block_stop":
+                block = blocks.get(event.get("index"))
+                if block is None:
+                    raise ai_router.ProviderError(f"{provider}: a stop for no open block")
+                block["stopped"] = True
+            elif kind == "message_delta":
+                stop_reason = (event.get("delta") or {}).get("stop_reason") or stop_reason
+                out = (event.get("usage") or {}).get("output_tokens")
+                if isinstance(out, int):
+                    output_tokens, delta_usage = out, True
+            elif kind == "message_stop":
+                stopped = True
+                break
+            elif kind == "error":
+                raise ai_router.ProviderError(f"{provider}: the stream reported an error")
+    except ai_router.ProviderError:
+        raise
+    except Exception as exc:
+        raise ai_router.ProviderError(f"{provider}: the stream failed ({type(exc).__name__})") from exc
+    finally:
+        try:
+            response.close()
+        except Exception:
+            logger.warning("[AI] closing a finished stream failed", exc_info=True)
+    if attempt.cancel.is_set():
+        raise Cancelled()
+    final = (SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens)
+             if stopped and delta_usage and isinstance(input_tokens, int) else None)
+    if not stopped:
+        raise ai_router.ProviderError(f"{provider}: the stream ended before the reply did")
+    ordered = [blocks[i] for i in sorted(blocks)]
+    calls = []
+    for block in ordered:
+        if block["type"] == "tool":
+            if not block["stopped"]:
+                raise ai_router.ProviderError(f"{provider}: a tool call was not finished", usage=final)
+            calls.append(_complete_call(provider, block, final))
+    text = "".join("".join(b["text"]) for b in ordered if b["type"] == "text")
+    truncated = stop_reason == "max_tokens"
+    if truncated and calls:
+        raise Truncated(f"{provider}: a tool call was cut off at the output limit", usage=final)
+    return SimpleNamespace(content=text, tool_calls=calls, truncated=truncated), final
+
+
+def _http_stream(url, *, json=None, headers=None, timeout=None):
+    """A streamed POST; the response's close() also closes its client."""
+    import httpx
+    client = httpx.Client(timeout=timeout)
+    try:
+        response = client.send(client.build_request("POST", url, json=json, headers=headers), stream=True)
+    except Exception:
+        client.close()
+        raise
+
+    class _Response:
+        status_code = response.status_code
+
+        @staticmethod
+        def iter_lines():
+            return response.iter_lines()
+
+        @staticmethod
+        def close():
+            try:
+                response.close()
+            finally:
+                client.close()
+    return _Response()
+
+
+_Http.stream = staticmethod(_http_stream)
+_STREAM_ADAPTERS = {"openai": _openai_stream, "xai": _openai_stream, "anthropic": _anthropic_stream}
+
+
+def turn_stream(task: str, *, business_id, messages: list, tools: Optional[list] = None, timeout: float = 120.0,
+                openai_client=None, purpose: Optional[str] = None, budget_business=None, on_event, cancel):
+    """`turn`, streamed (MSG-0 §2). Calls `on_event` in this thread with
+    attempt_start / text_delta / attempt_failed / done; returns what `turn`
+    returns; raises what `turn` raises, plus Cancelled. Every attempt that
+    sent a request is recorded once and settled once (§4)."""
+    import threading
+    purpose = purpose or task
+    tried = []
+    number = 0
+
+    def emit(event):
+        if cancel.is_set():
+            return                              # nothing is delivered after a cancel
+        try:
+            on_event(event)
+        except Exception:
+            logger.exception("[AI] the stream's consumer failed; the round is cancelled")
+            cancel.set()
+
+    for provider, model in ai_models.resolve(task):
+        if cancel.is_set():
+            raise Cancelled()
+        if ai_router._is_down(provider) or not os.environ.get(ai_models.KEYS.get(provider, "")):
+            continue
+        worst = _worst(provider, model, messages, tools)
+        reserved = 0.0
+        if budget_business is not None:
+            reserved = _pence(provider, model, worst)
+            why = RESERVATIONS.admit(budget_business, reserved)
+            if why:
+                raise BudgetRefused(why)
+        number += 1
+        n = number
+        outcome = {"recorded": True, "pence": 0.0}
+        attempt = _Attempt(cancel)
+        watcher = threading.Thread(target=attempt.watch, name="ai-stream-watch", daemon=True)
+
+        def note(tokens, estimated, provider=provider, model=model):
+            outcome["pence"] = _pence(provider, model, tokens)
+            outcome["recorded"] = _record(business_id, purpose=purpose, provider=provider, model=model,
+                                          input_tokens=tokens[0], output_tokens=tokens[1],
+                                          estimated=estimated) is not False
+        try:
+            if cancel.is_set():
+                raise Cancelled()
+            emit({"type": "attempt_start", "attempt": n, "provider": provider, "model": model})
+            watcher.start()
+            failure, reply, usage = None, None, None
+            try:
+                reply, usage = _STREAM_ADAPTERS[provider](
+                    provider, model, messages, tools, timeout, openai_client, attempt,
+                    lambda text, n=n: emit({"type": "text_delta", "attempt": n, "text": text}))
+            except Cancelled:
+                pass
+            except ai_router.ProviderError as exc:
+                failure = exc
+            except Exception as exc:            # a bug reading the stream is still this attempt's failure
+                logger.exception("[AI] %s: reading %s/%s's stream failed", task, provider, model)
+                failure = ai_router.ProviderError(f"{provider}: {type(exc).__name__}")
+            if cancel.is_set():
+                # §5: precedence. Billed at the worst if a request went, no breaker, no fallback.
+                if attempt.sent:
+                    note(worst, True)
+                raise Cancelled()
+            if isinstance(failure, Rejected) and not attempt.began:
+                tried.append(f"{provider}/{model}")
+                emit({"type": "attempt_failed", "attempt": n, "provider": provider})
+                logger.warning("[AI] %s: %s/%s refused the request (%s); trying the next provider",
+                               task, provider, model, failure)
+                continue
+            if failure is not None:
+                got = _tokens(failure.usage)
+                note(got or worst, got is None)
+                if not isinstance(failure, Truncated):
+                    ai_router._trip(provider)
+                tried.append(f"{provider}/{model}")
+                emit({"type": "attempt_failed", "attempt": n, "provider": provider})
+                logger.warning("[AI] %s: %s/%s failed (%s); trying the next provider", task, provider, model, failure)
+                continue
+            got = _tokens(usage)
+            note(got or worst, got is None)
+            if cancel.is_set():
+                raise Cancelled()
+            emit({"type": "done", "attempt": n})
+            reply.provider, reply.model = provider, model
+            return reply
+        finally:
+            attempt.done.set()
+            if watcher.is_alive():
+                watcher.join(1.0)
+            if budget_business is not None:
+                RESERVATIONS.settle(budget_business, reserved, **outcome)
+    if cancel.is_set():
+        raise Cancelled()
+    raise ai_router.AllProvidersFailed("No AI provider could answer" + (f" (tried {', '.join(tried)})" if tried else ""))
+
+
+def queue_events(loop, queue, stop=None):
+    """An `on_event` for a worker thread that puts each event on an asyncio
+    queue in `loop`; after `stop` is set, events are dropped (§2)."""
+    def put(event):
+        if stop is not None and stop.is_set():
+            return
+        loop.call_soon_threadsafe(queue.put_nowait, event)
+    return put
+
+
+_FAILED = object()
+
+
+async def turn_stream_async(task: str, *, cancel, **kwargs):
+    """MSG-0 §2: yields `turn_stream`'s events, then {"type": "reply",
+    "reply": reply}. When `cancel` is set it stops the worker and raises
+    Cancelled without waiting for the worker; when the consuming task is
+    cancelled it stops the worker and lets the cancellation through."""
+    import asyncio
+    import threading
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+    stop = threading.Event()
+    put = queue_events(loop, queue, stop)
+
+    def work():
+        try:
+            reply = turn_stream(task, on_event=put, cancel=stop, **kwargs)
+        except BaseException as exc:            # noqa: BLE001 - handed to the consumer or logged
+            if stop.is_set():
+                logger.info("[AI] a cancelled stream's worker ended: %s", type(exc).__name__)
+                return
+            put((_FAILED, exc))
+            return
+        put({"type": "reply", "reply": reply})
+
+    worker = asyncio.ensure_future(asyncio.to_thread(work))
+    cancelled = asyncio.ensure_future(cancel.wait())
+    getter = None
+    try:
+        while True:
+            if cancel.is_set():
+                raise Cancelled()
+            if queue.empty():
+                if worker.done():
+                    raise Cancelled()           # the worker ended without a reply (its consumer failed)
+                getter = asyncio.ensure_future(queue.get())
+                done, _ = await asyncio.wait({getter, cancelled, worker}, return_when=asyncio.FIRST_COMPLETED)
+                if getter not in done or cancel.is_set():
+                    getter.cancel()
+                    getter = None
+                    continue
+                item, getter = getter.result(), None
+            else:
+                item = queue.get_nowait()
+            if isinstance(item, tuple) and item and item[0] is _FAILED:
+                raise item[1]
+            yield item
+            if item.get("type") == "reply":
+                return
+    finally:
+        stop.set()
+        cancelled.cancel()
+        if getter is not None:
+            getter.cancel()

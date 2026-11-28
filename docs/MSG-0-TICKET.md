@@ -140,5 +140,7 @@ A failure after streaming began is **never** treated as a `Rejected` (unbilled) 
 
 ## Completion evidence (filled in by the builder)
 
-- `./check.sh full` output:
+- `./check.sh full` output: green (`5 passed 0 failed 1 skipped` stages; backend suite included). `pytest test_ai_chat_stream.py test_ai_chat.py`: 128 passed, three consecutive runs.
+- Built by Claude; `turn` is pinned by a source hash taken from origin/main (`test_turn_is_unchanged`).
+- Deviation for review: a cancelled consuming *task* gets its own `asyncio.CancelledError` (not `Cancelled`), so asyncio cancellation semantics hold; the worker is still stopped and settled once.
 - Status: approved (Codex packet review 4)
