@@ -169,7 +169,7 @@ These are already recorded separately. (The **existing** send, email, WhatsApp, 
 - **A section is comparable to a record only when every one of these holds:**
   1. trade, job_type, unit and spec_key are equal;
   2. `basis` is `contractor_price` (or `all_in` for a whole-job record);
-  3. the section's scope includes every one of the record's `scope_includes` and none of its `scope_excludes`;
+  3. the section's scope includes every one of the record's `scope_includes` and none of its `scope_excludes`. **Every priced line in the section must be classified:** a line whose `scope_item` is in neither list is extra work, compared separately or not at all. Only the subtotal of lines inside the record's scope is compared. A fixture with extra work checks this (review 3, finding 5);
   4. the section's quantity is inside `size_band`;
   5. the record's region is the quote's job region, or the record is UK-wide with a published factor for that region.
 
@@ -281,7 +281,7 @@ These are already recorded separately. (The **existing** send, email, WhatsApp, 
   - New `quote_issues` (id, business_id, quote_id, revision, severity `error`|`warning`, code, line_key, fingerprint, evidence jsonb, message, acknowledged_by, acknowledged_at, note).
   - `quote_settings` gains `materials_markup` (backfilled from `default_markup`), `subcontract_markup` (backfilled from `default_markup`) and `hours_per_day` (8).
 - **055 `trade_pricing`:**
-  - `business_rates` (business_id, role, unit, pence, confirmed_by, confirmed_at), **backfilled** from `quote_settings.labour_rates`: each `{role, rate}` becomes `(role, 'day', rate)`. The backfill is idempotent, and the runbook gives counts before and after.
+  - `business_rates` (business_id, role, unit, pence, confirmed_by, confirmed_at), **backfilled** from `quote_settings.labour_rates`. Existing records are `{role, daily_rate}` **in pounds** (`QuotesPage.tsx:74`, `quoting_api.py:1231`), so each becomes `(role, 'day', daily_rate × 100)`. A real-format fixture checks it: `{role: "Roofer", daily_rate: 250}` → 25,000 pence → still "£250/day", including in the rollback mirror (review 3, finding 2). The backfill is idempotent, and the runbook gives counts before and after.
   - `suppliers` (business_id, id, name, preferred).
   - `supplier_prices` (business_id, supplier_id, item_code, description, description_norm, unit, pack_size, pence, quoted_on, upload_id).
   - `supplier_matches` (business_id, description_norm, supplier_price_id, confirmed_by).
@@ -303,7 +303,8 @@ These are already recorded separately. (The **existing** send, email, WhatsApp, 
 - **Tests (local PostgreSQL, `scripts/rls-local.sh`):**
   - an `authenticated` client can't select, insert or update any new table directly, as the owner or as a non-owner in the **same** business;
   - `anon` can't either;
-  - the backend's endpoints refuse staff.
+  - the backend's endpoints refuse staff;
+  - **existing quote tables too** (review 3, finding 3): their member write policies (`028_baseline_live_state.sql:742`, `:754`) are verified on the live state, and a direct client write to a quote's lines, prices or `revision` either fails or makes the check stale, so the gate refuses it.
 - **Deployment:** each migration is applied to staging and production, with its runbook, before the PR that uses it merges.
 
 ### §D. Errors, warnings and the delivery gate
@@ -379,6 +380,21 @@ These are already recorded separately. (The **existing** send, email, WhatsApp, 
   - repeat research of a line;
   - an attempt too big for what's left.
 
+### §E.1 Escalated to Mike: how strict is the 50p cap? (review 3, finding 1)
+Codex is right that §E's figure is an **estimate**. Web search returns pages whose length the providers don't let us cap exactly, so one research attempt can cost a little more than reserved. Mike's choice:
+
+- **Option B (recommended): 50p is the admission limit.**
+  - No research starts unless its estimate fits.
+  - One attempt can overrun by a few pence; the overrun is recorded exactly, and research then stops for that quote.
+  - The platform-wide `profit_guard` limits still apply on top.
+  - It costs nothing extra to build.
+- **Option A: 50p is a hard ceiling.**
+  - Business Hero fetches search results itself, through a search API with a fixed fee per query.
+  - It cuts the results to a fixed length before the model reads them, so every attempt has a true maximum.
+  - That needs a new supplier, so a new processor, cost and terms, and roughly one more PR.
+
+**Until Mike decides, the packet stays unapproved for §E. 1a doesn't depend on it, so 1a can proceed.**
+
 ### §F. One engine for both entry points
 - `services/quote_engine.price_and_check(session, business_id, draft) → (lines, totals, issues)`. Both `generate_ai_quote` and the chat quote tool call it.
 - **The chat path:**
@@ -439,6 +455,7 @@ These are already recorded separately. (The **existing** send, email, WhatsApp, 
   - **Minimisation before sending:**
     - For a PDF with a text layer, the text is extracted locally. Lines matching account-detail patterns (sort code, account number, IBAN, "Account No.") are removed before the call.
     - Images are sent whole, and the upload screen says which provider reads them.
+    - `PROCESSORS.md` also records each provider's **own** retention of API inputs (including whole images) and the settings that apply to our account (review 3, finding 4).
   - **What's kept:** extraction returns, and stores, only item, item code, unit, pack size, price, supplier name and date (schema-enforced on `supplier_uploads.extracted`).
   - **Before confirmation:** pending lines live only on that row, visible only through that business's API. Nothing reaches `supplier_prices` until the user confirms.
   - **Retention:**
@@ -498,6 +515,8 @@ These are already recorded separately. (The **existing** send, email, WhatsApp, 
 | 9 Trade profile | §H |
 | 10 Learning rules | §I |
 | 11 Complete packet | §K |
+
+**Packet review 3:** findings 2–5 are folded in above (§C, §J, §A). Finding 1 is escalated to Mike (§E.1).
 
 **Packet review 2:**
 
