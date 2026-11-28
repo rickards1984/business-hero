@@ -1,6 +1,6 @@
-# QUOTE-1: an estimator that wins work (RED: prices customers act on), v2
+# QUOTE-1: an estimator that wins work (RED: prices customers act on), v3
 
-**v2 (28 Nov 2026)** adds Mike's decisions (D1–D5) and the contract (§A–§K) answering Codex packet review 1 (`audits/QUOTE-1-CODEX-PACKET-REVIEW-1.md`; mapping in §L). **Where the intent sections and the contract differ, the contract governs.**
+**v2 (28 Nov 2026)** added Mike's decisions (D1–D5) and a contract answering Codex packet review 1. **v3** answers packet review 2 (`audits/QUOTE-1-CODEX-PACKET-REVIEW-{1,2}.md`; mappings in §L). **Where the intent sections and the contract differ, the contract governs.**
 
 **North Star:** P2 and P8 (trust over cleverness: a wrong price costs more than a missing feature), P4 (the owner decides), P5 (what Aria learns is visible and editable), P7 (every call through the router), P9 (one business, sealed).
 
@@ -144,247 +144,373 @@ These are already recorded separately. (The **existing** send, email, WhatsApp, 
 - The real cost per quote is measured on the eval set and goes into the price catalogue.
 
 
-## Contract (v2)
+## Contract (v3)
 
-### §A. The benchmark library: comparable figures only (review finding 3)
-- **Where it lives:** `backend/data/quote_benchmarks/*.json`, versioned, loaded by `services/quote_library.py`. Its records are reference data, the same for every business.
-- **Every record has all of:**
-  - `trade`, `job_type`, and `unit` (`m2`, `m`, `point`, `each`, `day`, `hour`);
-  - `basis`: one of `contractor_price_ex_vat`, `contractor_price_inc_vat`, `employee_pay`, `material_trade`, `material_retail`;
-  - `includes`: `labour`, `materials` or both;
-  - `spec`: e.g. "EPDM 1.2 mm, fully bonded, on new 18 mm OSB deck";
-  - `scope_includes` and `scope_excludes`: e.g. strip existing, deck, insulation, trims, waste disposal, access equipment;
-  - `size_band` (min and max quantity), `minimum_charge` if published;
-  - `region`: an ITL1 code or `UK`, plus `regional_factor` (value and source) when a UK figure was adjusted;
-  - `low`, `typical`, `high`;
-  - source title, publisher, URL, published date and accessed date;
-  - `confidence`: `published_survey`, `published_guide` or `single_source`.
-- **Comparable means all of these match:** trade, job type, unit, basis, and what's included. The quote section's quantity must be inside the size band, and the region must match, or a UK figure has a cited regional factor. Basis is normalised (ex-VAT ↔ inc-VAT) only by the business's own VAT setting.
-- **Otherwise it isn't compared.** The check reads "No comparable benchmark for this (reason)", never a range.
-- **Labour:**
-  - `employee_pay` figures (e.g. ONS earnings) describe wages, not prices. They're **never** used as a charge-out rate or as a benchmark for a price.
-  - Charge-out day and hour rates come only from `contractor_price_*` records.
+### §A. The benchmark library: comparable figures only
+- **Where it lives:** `backend/data/quote_benchmarks/*.json`, versioned and loaded by `services/quote_library.py`. Its records are reference data, the same for every business. A JSON schema test rejects any record missing a field below.
+- **Each record:**
+  - **What it prices:** `id`, `version`, `trade`, `job_type`, `unit` (`m2`, `m`, `point`, `each`, `day`, `hour`, `hire_week`) and `category` (labour, material, equipment, all_in).
+  - **The price basis:**
+    - `basis`: one of `contractor_price`, `employee_pay`, `material_trade`, `material_retail`, `hire`;
+    - `tax_basis`: one of `ex_vat`, `inc_vat_20`, `inc_vat_5`. **A source whose VAT treatment can't be established isn't admitted.**
+  - **What it covers:**
+    - `spec_key`, from a fixed vocabulary per job type (e.g. `flat_roof.epdm_1_2mm_bonded`, `flat_roof.grp`, `flat_roof.felt_torch_on`);
+    - `scope_includes` and `scope_excludes`, as sets from a fixed per-job-type scope vocabulary (e.g. `strip_existing`, `new_deck`, `insulation`, `trims`, `waste_disposal`, `access_equipment`).
+  - **Size and region:**
+    - `size_band` (min and max quantity) and optional `minimum_charge`;
+    - `region`: an ITL1 code or `UK`. A UK record may carry a `regional_factors` table, but only from a source that publishes factors for building work by ITL1 region; that source is cited, and the factor isn't extrapolated across trades it doesn't cover.
+  - **The figures and their source:**
+    - `low`, `typical` and `high`, in pence;
+    - source title, publisher, URL, published date, accessed date and `confidence`.
+- **How a figure is normalised:**
+  - The source's own `tax_basis` converts it to ex-VAT: ÷1.20 for `inc_vat_20`, ÷1.05 for `inc_vat_5`.
+  - The comparison is always made against the quote's **ex-VAT net**.
+  - **The business's VAT registration never changes a source's figure.**
+- **A section is comparable to a record only when every one of these holds:**
+  1. trade, job_type, unit and spec_key are equal;
+  2. `basis` is `contractor_price` (or `all_in` for a whole-job record);
+  3. the section's scope includes every one of the record's `scope_includes` and none of its `scope_excludes`;
+  4. the section's quantity is inside `size_band`;
+  5. the record's region is the quote's job region, or the record is UK-wide with a published factor for that region.
+
+  Otherwise there's **no comparison**. The check reads "No comparable benchmark: <first failing rule>".
+- **Below the size band:**
+  - With a `minimum_charge`, the only check is whether the section total is below that charge (a "possible missed minimum" warning).
+  - Without one, there's no comparison.
+- **Labour:** `employee_pay` is never a price or a benchmark. Only `contractor_price` records give typical day and hour rates.
 - **Age:**
-  - published within 24 months: used;
-  - 24–48 months: used, and the warning says "figure from <year>";
+  - up to 24 months: used;
+  - 24–48 months: used, with "figure from <year>" on its warning;
   - older: not used.
-- **Mike's £130–180/m² (22 Nov) is testimony, not a source.** It's recorded as "Mike, from memory" in the eval set (§K), never in the library.
-- **The roof gate's fixture** (`backend/tests/fixtures/quote_roof_epdm.json`):
-  - 20 m² flat roof on a single-storey extension, in the North West;
-  - strip the existing felt, new 18 mm OSB deck, 120 mm PIR insulation, EPDM fully bonded, new trims, one skip, tower access;
-  - contractor price, ex-VAT.
+- **Mike's £130–180/m²** is testimony in the eval set (§K), never a library record.
+- **Postcode areas to ITL1** (about 120 areas) ship in 1a. They give a region before onboarding asks for one (§H).
+- **The roof fixture** (`backend/tests/fixtures/quote_roof_epdm.json`):
+  - 20 m², single-storey extension, North West;
+  - `spec_key` `flat_roof.epdm_1_2mm_bonded`;
+  - scope: `strip_existing`, `new_deck`, `insulation`, `trims`, `waste_disposal`, `access_equipment`;
+  - priced ex-VAT.
   
-  Its expected range comes from library records that are comparable to it. If none exist when 1a is done, the gate fails, so 1a has to deliver them. Mike can replace the fixture's details with the lost job's real ones.
-- **Tests cover:** missing evidence, stale evidence, incompatible evidence (each mismatched field), and below-range and above-range figures.
+  1a must deliver at least one record comparable to it; otherwise the roof gate fails.
+- **Numerical fixtures:**
+  - an inc-VAT source normalised correctly for an unregistered business;
+  - a spec or scope mismatch giving no comparison;
+  - a UK record with and without a regional factor;
+  - below band with and without a minimum charge;
+  - stale and expired records.
 
-### §B. One price-resolution table and one arithmetic (finding 5)
+### §B. Prices, markup and arithmetic
+**`unit_cost` stays the selling price.** It's what the customer pays per unit, ex-VAT, and it's what the calculator uses today (`money.py:186–189`: quantity × unit_cost). `markup_amount` remains informational, as now (`quoting_api.py:77–78`).
 
-**Labour lines.** The model chooses the **role** and the **quantity** (hours or days). Any price the model gives for labour is discarded. The rate is the first of these that exists:
+- **New, on each line:**
+  - `cost_basis` (pence per unit): what the business pays, for materials, equipment and subcontract;
+  - `price_source`, `source_ref` and `price_missing`.
+- **The engine sets selling prices once:**
+  - **Materials and equipment:** `unit_cost = round_half_up(cost_basis × (1 + materials_markup/100), 2 dp)`.
+  - **Subcontract:** the same formula, with `subcontract_markup`.
+  - **Labour:** `unit_cost` is the resolved rate (a charge-out rate already includes margin), so `cost_basis` is empty and markup is 0.
+  - **Markup amount:** `markup_amount = (unit_cost − cost_basis) × quantity`, stored as today.
+- **Markup is applied exactly once.**
+  - Reusing a past price (material row 3 below) takes that line's **`cost_basis`**, never its `unit_cost`, so margin never compounds.
+  - Lines saved before 1b have no `cost_basis` and are **not** reused.
+- **When the user edits a line:**
+  - editing `unit_cost` sets `price_source=user` and leaves `cost_basis` as it was;
+  - editing `cost_basis` recomputes `unit_cost`;
+  - editing markup recomputes `unit_cost`.
+- **Missing prices:**
+  - A line whose price couldn't be resolved has `price_missing = true`. It is stored with `unit_cost` 0 because the calculator needs a number, but it's **displayed as "Price needed", never £0.00**.
+  - The quote's total shows "incomplete".
+  - The flag is cleared only by the user entering a price; an explicit 0 is allowed and labelled "zero price".
+  - `_decimal_line_items` (`quoting_api.py:138`) and the frontend mapping (`QuotesPage.tsx:332`) carry `price_missing` through unchanged.
+  - A test checks that no conversion turns a missing price into a deliverable 0.
 
-| # | Source | Label on the line |
+**Labour rate** (the model's figure is always discarded), first that exists:
+
+| # | Source | Label |
 |---|---|---|
-| 1 | The user's figure on this line or quote. An explicit 0 is allowed and labelled "zero rate". | Your figure |
-| 2 | The business's saved rate for the role, in the same unit | Your rate |
-| 3 | The business's saved rate in the other unit, converted using the business's `hours_per_day` (default 8, in Quote settings) | Your rate (converted) |
-| 4 | The library's contractor rate for that role and the job's region | Typical for <region>: check |
-| 5 | None | **No rate: enter one.** This blocks delivery (§D). |
+| 1 | The user's figure on this line (0 allowed) | Your figure |
+| 2 | `business_rates` for the role, in the same unit | Your rate |
+| 3 | `business_rates` in the other unit × or ÷ `hours_per_day` (Quote settings, default 8) | Your rate (converted) |
+| 4 | The library's `contractor_price` for the role, in the job region | Typical for <region>: check |
+| 5 | None | `price_missing` (an **error**, §D) |
 
-**Material lines.** The price is the first of these that exists:
+**Material and equipment cost basis** (the model's figure is always discarded), first that exists:
 
 | # | Source | Notes |
 |---|---|---|
-| 1 | The user's figure on this line | |
-| 2 | The business's supplier price for a **matched** item | A match is one of: the same supplier item code; a match the user confirmed once and that is remembered; or the same description and unit after normalising case and spaces. A pack converts only when both the pack size and the unit are known. Among matches: the preferred supplier, if set; otherwise the cheapest price dated within 90 days; otherwise the newest, labelled "may be out of date". |
-| 3 | The business's own price for the same item on its sent or accepted quotes, within 12 months | Labelled with the quote it came from |
-| 4 | A library `material_trade` price | Labelled "typical trade price: check" |
-| 5 | A library or researched `material_retail` price × the factor | Labelled "estimated from retail: check", with the factor used |
-| 6 | None | **No price: enter one.** This blocks delivery. |
+| 1 | The user's figure | |
+| 2 | A matched `supplier_prices` row | Matched by the same item code, a remembered match the user confirmed (`supplier_matches`), or the same normalised description and unit. A pack converts only when both pack size and unit are known. Choosing between matches: the preferred supplier (`suppliers.preferred`); otherwise the cheapest dated within 90 days; otherwise the newest, labelled "may be out of date" |
+| 3 | The `cost_basis` of the same item on the business's sent or accepted quotes within 12 months | Labelled with that quote |
+| 4 | A library `material_trade` or `hire` price | "Typical trade price: check" |
+| 5 | A library or researched `material_retail` price × the factor | "Estimated from retail: check", showing the factor |
+| 6 | None | `price_missing` (an error) |
 
-**The factor** (trade ÷ retail, between 0 and 1) is the first of these that exists:
+**Subcontract cost basis:**
+1. the user's figure;
+2. a confirmed subcontractor quotation (an upload, 1d);
+3. the same subcontract item on the business's quotes within 12 months;
+4. otherwise `price_missing`. There's no library row for subcontract.
+
+**"Other" lines:**
+1. the user's figure;
+2. otherwise `price_missing`.
+
+**The factor (trade ÷ retail, in (0, 1]),** first that exists:
 1. the business's factor for that supplier;
 2. the business's factor for the category;
 3. the business's overall factor;
 4. the library's category factor (D3);
-5. none: the retail price is shown unconverted, with a warning that the trade price is probably lower.
+5. none: the retail price is used unconverted, with a warning that it is probably above the trade price.
 
-**Arithmetic.**
-- `_calculate_totals` (`quoting_api.py:185`) stays the only place totals are worked out.
-- The engine produces line items in today's shape (`quantity`, `unit`, `unit_cost`, `markup_percentage`), with `Decimal` values and unit costs rounded half-up to 2 dp.
-- **Markup:**
-  - Material lines carry the business's `materials_markup` (a new setting; it starts at today's `default_markup`).
-  - Labour lines carry 0, because a charge-out rate already includes margin.
-  - The user can override markup on any line.
-- **VAT** comes only from the business's tax context (`_quote_tax_context`, `:157`), never a fixed 20%. Discounts work as today.
-- **Fixtures:** worked numerical examples go through save, reload, the PDF data (`_get_quote_pdf_data`, `:759`) and the chat summary, and must come out identical.
+**VAT** comes only from `_quote_tax_context` (`:157`). Discounts work as today.
 
-### §C. Storage: migrations 054–056, each with an RLS runbook (finding 7)
-(047–053 are reserved for the messenger, `docs/MSG-1-DESIGN.md` §6.)
+**Worked fixtures** go through save, reload, the PDF data (`:759`), **convert-to-invoice** (`:606–740`, which copies `unit_cost`), and the chat summary:
+- a material with cost £100 and 20% markup: unit_cost £120, line £120, markup £20;
+- labour: 2 days at £250;
+- a missing price;
+- a 0 entered by the user;
+- a business that isn't VAT-registered.
 
+### §C. Storage: migrations 054–056 (047–053 are the messenger's)
 - **054 `quote_checks`:**
-  - `quotes` gains `revision` (int, +1 on every update) and `draft_id`.
-  - `quote_line_items` gains `line_key` (uuid, stable across the delete-and-reinsert in `update_quote` `:436–532`; sent by the client, and generated when missing), `price_source`, `source_ref` (jsonb: record id, supplier price id, quote id, or citation) and `requested_by`.
-  - New `quote_check_results` (quote_id, business_id, revision, result jsonb, checked_at).
-  - New `quote_warnings` (id, business_id, quote_id, revision, code, line_key, fingerprint, message, acknowledged_by, acknowledged_at, note).
+  - `quotes` gains `revision` (+1 on every update), `draft_id`, `job_region`, and `decline_reason` (price, timing, chose another, no response, other, or null).
+  - `quote_line_items` gains:
+    - `line_key` (a stable uuid, sent by the client and kept across the delete-and-reinsert at `update_quote` `:436–532`, generated when missing);
+    - `cost_basis`, `price_source`, `source_ref` jsonb and `price_missing`;
+    - `section_key` (the job section the line belongs to), `spec_key`, `scope_item` (one scope vocabulary item or null), and `requested_by`.
+  - New `quote_check_results` (business_id, quote_id, revision, result jsonb with per-section comparability evidence, checked_at).
+  - New `quote_issues` (id, business_id, quote_id, revision, severity `error`|`warning`, code, line_key, fingerprint, evidence jsonb, message, acknowledged_by, acknowledged_at, note).
+  - `quote_settings` gains `materials_markup` (backfilled from `default_markup`), `subcontract_markup` (backfilled from `default_markup`) and `hours_per_day` (8).
 - **055 `trade_pricing`:**
-  - `business_trade_profile` (business_id primary key, region, trades text[], hours_per_day, answered_at, declined_at);
-  - `business_rates` (business_id, role, unit, pence, confirmed_by, confirmed_at);
-  - `supplier_prices` (business_id, supplier, item_code, description, unit, pack_size, pence, quoted_on, upload_id);
-  - `supplier_uploads` (business_id, status, storage_path, created_by, expires_at);
-  - `business_price_factors` (business_id, scope ∈ overall/category/supplier, key, factor);
+  - `business_rates` (business_id, role, unit, pence, confirmed_by, confirmed_at), **backfilled** from `quote_settings.labour_rates`: each `{role, rate}` becomes `(role, 'day', rate)`. The backfill is idempotent, and the runbook gives counts before and after.
+  - `suppliers` (business_id, id, name, preferred).
+  - `supplier_prices` (business_id, supplier_id, item_code, description, description_norm, unit, pack_size, pence, quoted_on, upload_id).
+  - `supplier_matches` (business_id, description_norm, supplier_price_id, confirmed_by).
+  - `business_price_factors` (business_id, scope, key, factor).
   - `quote_corrections` (business_id, quote_id, line_key, field, from, to, at).
-- **056 `quote_drafts`:** `quote_drafts` (id, business_id, created_by, created_at, research_cap_pence, reserved_pence, spent_pence).
-- **Every table** has `business_id` with composite foreign keys to the business's own rows (the 046 lesson: real unique targets, checked on staging first), and an RLS policy limiting rows to members of that business.
-- **Deployment order:** each migration is applied to staging and production **before** the PR that uses it merges, as with 046.
+  - `business_trade_profile` (business_id, region, trades text[], answered_at, declined_at).
+  - `supplier_uploads` (business_id, id, kind `supplier`|`subcontractor`, status `pending`|`confirmed`|`discarded`, storage_path, extracted jsonb holding only §J's minimised fields, created_by, expires_at).
+- **Rates have one owner.** From 1b, `business_rates` is canonical:
+  - The Quote settings API reads it and writes it.
+  - It also mirrors writes into `quote_settings.labour_rates`, so a code rollback still sees current rates. The mirror is removed in a later ticket.
+  - **A test:** a business whose rates exist only in the old field before migration gets "Your rate" after it, never the library's.
+- **056 `quote_research`:**
+  - `quote_drafts` (business_id, id, created_by, created_at, research_cap_pence, reserved_pence, spent_pence, closed);
+  - `quote_research_attempts` (business_id, id, draft_id, state `reserved`|`settled`, reserved_pence, spent_pence, created_at, settled_at).
+- **Access (the 046 precedent, `046_inbox_reply_examples.sql:39–40`):**
+  - Every new table does `REVOKE ALL … FROM PUBLIC, anon, authenticated, service_role` and enables RLS with **no client policies**. Only the backend reads and writes them, through the API's own authorisation.
+  - New columns on existing tables are written only by the backend's endpoints.
+  - Composite foreign keys go to `(business_id, id)` on real unique keys, checked on staging first (the 046 lesson).
+- **Tests (local PostgreSQL, `scripts/rls-local.sh`):**
+  - an `authenticated` client can't select, insert or update any new table directly, as the owner or as a non-owner in the **same** business;
+  - `anon` can't either;
+  - the backend's endpoints refuse staff.
+- **Deployment:** each migration is applied to staging and production, with its runbook, before the PR that uses it merges.
 
-### §D. The delivery gate and acknowledgements (finding 1)
-- **One function, `services/quote_gate.assert_deliverable(session, business_id, quote_id)`.** It takes the quote row `FOR UPDATE`. It refuses with 409 and the list of warnings when either is true:
-  - the latest check's revision isn't the quote's current revision (re-check needed);
-  - any warning on that revision is unacknowledged.
-- **Every delivery path calls it before any side effect:**
-  - `POST /{id}/send` (`:551`);
-  - `send-email` (`:840`);
-  - `send-whatsapp` (`:950`);
-  - `convert-to-invoice` (`:606`);
-  - `generate-pdf` (`:815`);
-  - the messenger's Drive/OneDrive export (MSG design §5.5), which uses the same function.
-- **PDF preview:** a quote that can't be delivered still previews, but with a "DRAFT: not checked" watermark on every page. The clean PDF only comes from a deliverable quote.
-- **Scope:** the gate applies to every quote created or edited after 1b is deployed; each save runs the checks. Quotes from before then, never edited since, are labelled "created before checks" and aren't blocked. Their first edit puts them under the gate.
-- **Acknowledgements are bound to the revision.**
-  - A warning's `fingerprint` is the hash of its code, line key and figures.
-  - When an edit produces the **same** fingerprint, the acknowledgement carries over.
-  - Changed figures produce a new, unacknowledged warning.
-  - Only an active owner can acknowledge (the same check as MSG-2's `_is_active_owner`).
-- **Concurrency:** update and gate both lock the quote row. A send that races an edit sees either the old revision with its checks, or the new revision, which must be checked first. It never sees a mix.
+### §D. Errors, warnings and the delivery gate
+- **Errors can't be overridden.** They block delivery until the quote is changed:
+  - `price_missing` on any line;
+  - inconsistent units or arithmetic (quantity × unit_cost ≠ line total, m² against m, duplicate lines, VAT or markup counted twice);
+  - a check older than the current revision.
+- **Warnings are the owner's to acknowledge:**
+  - outside the comparable range, or below a minimum charge;
+  - not asked for, or a premium material;
+  - an estimated or retail-unconverted price;
+  - a stale source;
+  - lost on price before (§I).
+- **The roof rule (P4: the owner decides):** an over-range result can reach a customer only after an owner has acknowledged a warning that names the range, its source and its date. It can never reach a customer unflagged.
+- **The gate is `services/quote_gate.assert_deliverable(session, business_id, quote_id)`.**
+  - It locks the quote row with `FOR UPDATE`.
+  - It refuses with 409 when there's any error, an unacknowledged warning on the current revision, or a check that isn't for the current revision.
+  - **Every delivery path calls it before any side effect:**
+    - `/send` (`:551`), `/send-email` (`:840`), `/send-whatsapp` (`:950`);
+    - `/convert-to-invoice` (`:606`), `/generate-pdf` (`:815`);
+    - the messenger's export (MSG design §5.5).
+  - A quote that can't be delivered still previews as a PDF, with "DRAFT: not checked" on every page, from a separate endpoint (`/preview-pdf`). The clean PDF only comes from `/generate-pdf` once the gate passes.
+- **Scope:**
+  - Every quote created or edited after 1b is deployed is checked on each save.
+  - A quote from before then that hasn't been edited since is labelled "created before checks" and isn't blocked.
+  - Its first edit brings it under the gate.
+- **Acknowledgement:** `POST /v1/quotes/{id}/issues/{issue_id}/acknowledge` with `{revision}`.
+  - Only an active owner may call it (`_is_active_owner`, as MSG-2).
+  - It's refused with 409 unless `revision` is the current one, which covers a stale browser tab.
+  - It's done under the same row lock.
+- **The fingerprint** is the hash of the code, the line key, and **all of the warning's evidence**. For example:
+  - the lines' description, quantity, unit, unit_cost, cost_basis and price_source;
+  - `requested_by`, `spec_key` and the section's scope set;
+  - the job region;
+  - the benchmark's id and version;
+  - the section's net.
+  
+  An acknowledgement carries to a new revision only when the fingerprint is identical. A change of scope, spec or region gives a new, unacknowledged warning.
 - **Tests:**
-  - each path called directly through the API, with unacknowledged warnings, has **no side effect** (no email or WhatsApp call, no status change, no invoice, no clean PDF);
-  - an edit after acknowledgement re-blocks when the figures changed, and doesn't when they didn't;
-  - a concurrent edit and send, on PostgreSQL;
+  - each path called directly with an error and with an unacknowledged warning: **no side effect** (no email or WhatsApp call, no status change, no invoice, no clean PDF);
+  - acknowledging every warning still leaves an error blocking;
+  - a scope-only edit re-blocks;
+  - an acknowledgement racing an edit, and a send racing an edit, on PostgreSQL;
+  - a staff member's acknowledgement is refused;
+  - a stale-revision acknowledgement is refused;
   - a legacy quote, and a legacy quote after its first edit.
 
-### §E. The research cap: reserved per draft, atomically (finding 2)
-- **The identity:** generation (form or chat) first creates a `quote_drafts` row and returns its `draft_id`. The saved quote keeps it, so re-researching a line later uses the same budget.
-- **What counts:** web-search fees **plus** the tokens of research calls. The drafting call itself doesn't count against the cap; it's costed under `quote` and stays under `profit_guard`.
-- **Before each research attempt (including retries and fallbacks):**
-  - The attempt's worst cost is `max_searches × the provider's search fee + max tokens × the price`. `max_searches` is 3 per call.
-  - It's reserved with one statement:
-    ```sql
-    UPDATE quote_drafts SET reserved_pence = reserved_pence + :worst
-    WHERE id = :d AND business_id = :b AND spent_pence + reserved_pence + :worst <= research_cap_pence
-    RETURNING id
-    ```
-  - No row returned means the cap is reached: the line is labelled "not researched: cap reached".
-- **Settling:**
-  - `spent += actual` and `reserved −= worst`, in one statement.
-  - A timeout, cancel or unknown charge settles at the worst.
-  - A crash leaves `reserved` in place, so it counts against the cap (the cautious side).
-- **The cap:** 50p by default (D5), set on the admin page, and copied onto each draft when it's created.
+### §E. The research cap
+- **The identity:** generation (form or chat) creates a `quote_drafts` row first; the saved quote keeps its `draft_id`.
+- **What counts:** search fees and the research calls' tokens, including search content billed as input. The drafting call doesn't count; it's under `quote` and `profit_guard`.
+- **Each research attempt reserves its bounded cost first:**
+  - `searches × fee + (request characters + searches × SEARCH_CONTENT_TOKENS) × p_in + output_limit × p_out`.
+  - `p_in` and `p_out` are taken at the model's **higher** price tier where prices depend on context (`ai_costs.py:151–153`).
+  - `searches` is 3, and **each adapter enforces it**: Anthropic's `max_uses`, OpenAI's `max_tool_calls`. A provider with no enforceable search limit isn't used for research.
+  - `SEARCH_CONTENT_TOKENS` is a per-provider constant, measured on the eval set and set in `ai_costs`.
+  - **Search content can't be bounded exactly**, so the cap is defined as: *no research attempt starts unless spent + reserved + its bound ≤ cap*. If an attempt's actual cost exceeds its bound, the excess is recorded accurately, the draft is `closed` to further research, and the overrun is logged for tuning `SEARCH_CONTENT_TOKENS`.
+- **Reserve** (one transaction):
+  - insert a `quote_research_attempts` row (`reserved`);
+  - then `UPDATE quote_drafts SET reserved_pence = reserved_pence + :bound WHERE id = :d AND business_id = :b AND NOT closed AND spent_pence + reserved_pence + :bound <= research_cap_pence RETURNING id`;
+  - if no row comes back, roll back: the line is "not researched: cap reached".
+- **Settle exactly once:**
+  - `UPDATE quote_research_attempts SET state='settled', spent_pence=:actual WHERE id=:a AND state='reserved' RETURNING reserved_pence`.
+  - Only if a row comes back are the draft's counters moved, in the same transaction.
+  - A timeout, cancel or unknown charge settles at the bound.
+  - Attempts still `reserved` after 15 minutes are settled at their bound by the existing scheduler.
+- **The cap** is 50p by default (D5), set on the admin page and copied onto each draft.
 - **Tests (PostgreSQL):**
   - parallel attempts at the edge of the cap;
   - retries and fallbacks each reserving;
-  - repeat research of the same line;
-  - an attempt bigger than what's left being refused;
-  - a cancel settling at the worst.
+  - the same attempt settled twice (moves the counters once);
+  - an overrun closing the draft;
+  - the sweeper;
+  - repeat research of a line;
+  - an attempt too big for what's left.
 
-### §F. One engine for both entry points (finding 6)
-- `services/quote_engine.price_and_check(session, business_id, draft) → (lines, totals, warnings)`. `generate_ai_quote` and the chat quote tool both call it.
+### §F. One engine for both entry points
+- `services/quote_engine.price_and_check(session, business_id, draft) → (lines, totals, issues)`. Both `generate_ai_quote` and the chat quote tool call it.
 - **The chat path:**
-  - It takes figures only from the engine's output, with VAT from the business's tax context.
-  - Its wording reports what was drafted: "I've drafted it: £X + VAT. 3 lines are estimates and 1 warning needs checking." It never says "priced up".
-  - The old handler's own arithmetic is removed.
-- **A line with no evidence** (cap reached, nothing in the library) has **no number**. It shows "price needed" and blocks delivery. It's never the model's figure.
-- **Grounding tests:** the chat reply's figures equal the engine's, under the business's stored rates, tax settings and sources; and a fixed 20% never appears.
+  - It shows only the engine's figures, with VAT from the business's tax context.
+  - It reports what was drafted, e.g. "I've drafted it: £X + VAT so far; 2 prices needed, 3 estimates, 1 warning to check".
+  - The old arithmetic and fixed 20% (`assistant_chat.py:234–254`) are removed.
+- **A line without evidence has no number.** It shows "Price needed" (an error, §D).
+- **Grounding tests:**
+  - chat figures equal the engine's under stored rates, tax and sources;
+  - no fixed 20%;
+  - a "Price needed" line is never totalled as a price.
 
-### §G. Models, images and research through the router (finding 8), in 1c
+### §G. Models, images and research through the router (1c)
 - `quote` and `quote_chat` move to `services/ai_text`.
 - **1c adds to `ai_text`:**
-  - **Images** for both OpenAI (`image_url` parts) and Anthropic (`image` blocks with base64 data, from today's `quoting_api.py:1242` input), kept through fallbacks;
-  - **Native web search**: Anthropic's web search server tool and OpenAI's search tool. Citations are parsed into `source_ref`, and search counts are costed at the prices `ai_costs` already holds (`ai_costs.py:49`, `:68`).
-- **Tests:** the real payload shape per provider, images preserved after a failover, and citations and search costs recorded.
+  - **Images:** OpenAI `image_url` parts and Anthropic base64 `image` blocks, from today's `quoting_api.py:1242` input, preserved across fallbacks.
+  - **Native web search with enforced limits (§E):** Anthropic's web search tool and OpenAI's search tool. Citations are parsed into `source_ref`, and search costs come from `ai_costs`.
+- **Tests:** real payload shapes per provider, images kept after a failover, search limits present in every research request, citations stored, and costs recorded.
 
-### §H. The trade profile (finding 9)
-- **Canonical storage:** `business_trade_profile` (§C).
-- **`industry` keeps its current role:** `feature_flags.industry` wins over `quote_settings.industry`, as in `quoting_api.py:1165`. It only decides whether to ask the questions: a business counts as a trade if its industry is one of `construction`, `trades`, `roofing`, `building`, `electrical` or `plumbing` (the list sits in one constant, checked against the wizard's options at build time).
-- **Trades** come from a fixed list: roofing, groundworks, carpentry, plastering, bricklaying, electrical, plumbing, decorating, general_building or other. A business can choose several.
-- **Region:** an ITL1 code, suggested from the business address's postcode where there is one.
-- **Each quote has a job region**, which starts as the profile's region and can be changed on that quote. It's for work outside the home region.
-- **Declined or not answered:** UK-wide figures are used, labelled "UK figures: set your region for closer ones". The questions are asked once more, at the next quote.
-- **Tests:** conflicting industry values, a multi-trade business, a job outside the home region, and a declined answer.
+### §H. The trade profile (1d)
+- **Storage:** `business_trade_profile` (§C).
+- **`industry` keeps its current role:** `feature_flags.industry` wins over `quote_settings.industry` (`quoting_api.py:1165`). It only decides whether to ask the questions.
+  - A business counts as a trade if its industry is in `TRADE_INDUSTRIES`. That's one constant, `construction`, `trades`, `roofing`, `building`, `electrical` and `plumbing`, checked against the wizard's and Quotes page's options at build time.
+- **Trades** come from a fixed list (several allowed): roofing, groundworks, carpentry, plastering, bricklaying, electrical, plumbing, decorating, general_building or other.
+- **Region:** an ITL1 code, suggested from the business postcode (§A's table).
+- **Each quote's `job_region`** starts as the profile's region, and can be changed on that quote.
+- **Before 1d, or if declined:** the region comes from the postcode table; with no postcode, UK-wide figures are used, labelled "UK figures: set your region for closer ones". A declined answer is asked once more, at the next quote.
+- **Tests:** conflicting industry values, several trades, a job outside the home region, a declined answer, and no postcode.
 
-### §I. Learning, visibly (finding 10), in 1c
-- **A usual rate only changes when the user says yes.** "Save £X/day as your usual roofer rate?" Yes → `business_rates`. Without a yes it's a one-off edit, saved as a `quote_corrections` row, and the rate doesn't change.
-- **The business's own ranges:**
-  - A section counts only from a quote that is **accepted**, comparable (§A fields), and dated within 24 months.
-  - Each quote counts once, keyed by its id. If it's un-accepted, edited or deleted, it's removed.
-  - The range is shown from 3 such jobs onwards, over the last 10, leaving out any above 2× or below 0.5× the median.
-- **Decline reason:** `/decline` gains an optional `reason` (price, timing, chose another, no response, other).
-  - The next comparable quote's check reads "Your last 2 quotes like this were lost on price".
-  - It doesn't change any figure automatically.
-- **Spec creep, made checkable:**
-  - The model tags each line with `requested_by`: either the phrase in the job description that line answers, or `standard_for_job`, when the library record's `scope_includes` lists that item.
-  - A line with neither is flagged "not asked for".
-  - A line whose library material is marked `premium` is flagged when a standard alternative exists.
-  - The tags are the model's, and the warning says so.
-- **Aria's read tools,** tenant-scoped and with grounding tests (North Star §8): `get_trade_profile`, `get_business_rates`, `get_supplier_prices`, `get_quote_checks`.
-- **Tests:** a declined "save as usual", repeated status changes, a source quote that's edited or deleted, two businesses kept apart, and fewer than 3 jobs (no range shown).
+### §I. Learning, visibly (1c)
+- **Usual rates change only on a yes.** Aria asks: "Save £X/day as your usual roofer rate?"
+  - Yes → `business_rates`.
+  - No answer, or no, → a `quote_corrections` row only.
+- **The business's own range for a comparable section** (§A rules, by section):
+  - It counts accepted quotes only, within 24 months. Each quote counts once, keyed by its id, and comes out again if it's un-accepted, edited or deleted.
+  - It takes the last 10, then removes any outside 0.5×–2× of their median.
+  - **It's shown only if at least 3 remain after that.**
+- **Decline reason:** `/decline` takes an optional `reason`.
+  - The warning "2 of your last 4 comparable quotes were declined on price" appears only when at least 2 comparable quotes within 12 months have `decline_reason = 'price'`; it states the true counts.
+  - No figure changes automatically.
+- **Checking "asked for":** a line's `requested_by` is checked, not trusted. It's accepted only if:
+  - it's a phrase that occurs in the job description (normalised for case and spaces); or
+  - it's `standard_for_job` with a `scope_item` in the comparable record's `scope_includes`.
+  
+  Anything else is "not asked for". A `premium`-marked library material is flagged when the record lists a standard alternative.
+- **Tests:** a declined "save as usual", repeated status changes, edited or deleted source quotes, two businesses kept apart, 3 jobs filtered down to 2 (no range), the loss statement with 1 versus 2 qualifying quotes, and a fabricated `requested_by`.
 
-### §J. Privacy of quotations (finding 4)
-- **Mike's merchant quotations (D3):**
+### §J. Privacy of quotations
+- **Mike's merchant quotations (1a):**
   - They stay in `~/Documents/BH-quote-research/merchant-quotes/`.
-  - They're read by Claude Code in a local session (Anthropic) with Mike's consent of 28 Nov 2026. No other processor is used; they aren't uploaded to Business Hero or to any other provider.
-  - The working extraction stays in the same folder.
-  - **The repo gets only aggregated factors:** category, factor, number of lines (at least 3), and the date range. The data file has no free-text fields, so names, addresses, account numbers and quote numbers can't appear. A test checks the file against its schema, which contains no supplier name ("a regional builders' merchant").
-  - The eval set uses the fixture of §A, not the quotations.
+  - They're read only by Claude Code in a local session (Anthropic), with Mike's consent of 28 Nov 2026, and aren't uploaded anywhere else.
+  - The repo gets only aggregated factors (category, factor, line count ≥ 3, date range). The file's schema has no free-text field and no supplier name; a test enforces it.
 - **Customer uploads (1d):**
-  - Files go to a private, tenant-scoped storage path (`<business_id>/supplier-uploads/<id>`).
-  - The extraction call goes through `ai_text` to the providers already covered (P9).
-  - Logs carry counts and ids, never line contents or file text.
-- **Before confirmation:** the extracted lines live only on the `supplier_uploads` row, with status `pending`, visible only to that business. Nothing reaches `supplier_prices` until the user confirms.
-- **Retention:**
-  - Pending uploads, and their files, are deleted after 7 days.
-  - A confirmed upload's file is kept until the user deletes it, and also goes when the business is deleted (MSG design §5.12).
-- **Tests:** another business can't read a pending or confirmed upload (on PostgreSQL); logs carry no line text; and the citations shown on a customer's PDF never include supplier account details.
+  - **Processors:** 1d creates `docs/PROCESSORS.md`, naming each provider that may receive upload content (OpenAI and Anthropic, as configured on the admin page) with a link to its API data terms. **Mike confirms the list before 1d merges.**
+    - The extraction task's chain contains only listed providers.
+    - Fallbacks never leave the list.
+    - Extraction calls never carry search tools.
+  - **Minimisation before sending:**
+    - For a PDF with a text layer, the text is extracted locally. Lines matching account-detail patterns (sort code, account number, IBAN, "Account No.") are removed before the call.
+    - Images are sent whole, and the upload screen says which provider reads them.
+  - **What's kept:** extraction returns, and stores, only item, item code, unit, pack size, price, supplier name and date (schema-enforced on `supplier_uploads.extracted`).
+  - **Before confirmation:** pending lines live only on that row, visible only through that business's API. Nothing reaches `supplier_prices` until the user confirms.
+  - **Retention:**
+    - Pending uploads are deleted after 7 days.
+    - On confirmation the original file is deleted, unless the user ticks "keep a copy". A kept copy is deleted with the business (MSG §5.12) or when the user deletes it.
+  - **Logs** carry counts and ids only.
+  - **Tests:**
+    - an outbound payload snapshot per provider, with redaction applied;
+    - fallbacks stay on the list;
+    - another business can't read a pending or confirmed upload (PostgreSQL);
+    - logs carry no line text;
+    - customer-facing citations never include supplier account details.
 
-### §K. Delivery: four PRs, each a complete packet (findings 7, 11)
+### §K. Delivery: four PRs
 
 | PR | What | Risk | Builder → reviewer | Branch | Budget | Depends on |
 |---|---|---|---|---|---|---|
-| **1a** | The library (§A) and factors (§J). Loader, schema tests, and the roof fixture's comparable records | RED (customer-facing figures) | Claude → Codex reviews **every** source and figure | `ticket/QUOTE-1a-library` | M | Mike's quotations in the folder |
-| **1b** | Migrations 054–056 with runbooks; the engine (§B, §F) wired into **both** entry points; the gate (§D); the cap (§E) | RED | Codex → Claude; **tests first, reviewed before code** | `ticket/QUOTE-1b-engine` | L | 1a merged; 054–056 applied |
-| **1c** | Router move, images and search (§G); learning (§I); Aria's tools; the eval set | RED | Codex → Claude; tests first | `ticket/QUOTE-1c-models` | L | 1b |
-| **1d** | Trade profile and onboarding questions (§H); supplier uploads (§J) | RED (privacy) | Codex → Claude; tests first | `ticket/QUOTE-1d-profile` | M | 1b (055 is already applied) |
+| **1a** | The library (§A), postcode→ITL1 table, factors (§J), loader and schema tests, records comparable to the roof fixture | RED | Claude → **Codex** reviews every source and figure | `ticket/QUOTE-1a-library` | M | Mike's quotations in the folder |
+| **1b** | Migrations 054–056 with runbooks; the engine (§B, §F) wired into **both** entry points; errors, warnings and the gate (§D); the cap (§E) on any research call; CSV supplier-price import; Aria's tools for data that 1b adds: `get_quote_checks`, `get_business_rates`, `get_supplier_prices` | RED | Codex → **Claude**; tests first, reviewed before code | `ticket/QUOTE-1b-engine` | L | 1a merged; 054–056 applied |
+| **1c** | The router move, images and search (§G); learning (§I); the eval set | RED | Codex → **Claude**; tests first | `ticket/QUOTE-1c-models` | L | 1b |
+| **1d** | Trade profile and questions (§H), with `get_trade_profile`; supplier and subcontractor uploads (§J); `docs/PROCESSORS.md` | RED (privacy) | Codex → **Claude**; tests first | `ticket/QUOTE-1d-profile` | M | **1c** (images); Mike confirms PROCESSORS.md |
 
-- **Every step can ship on its own:**
-  - After 1b, both entry points are fully checked and gated, using business rates, the library and UK or postcode-derived regions.
-  - 1c and 1d add sources and learning; nothing is ever half-enforced.
-  - Before 1d, the region comes from the business's postcode, or else UK-wide figures are used with that label.
-- **Repair limit:** 3 cycles per PR, then escalate to Mike.
+- **Every step can ship on its own.**
+  - After 1b, both entry points are fully checked and gated. They use business rates, supplier prices typed in or imported by CSV, the library, and the postcode region or the UK-wide figures.
+  - No PR exposes a quote path that isn't enforced.
+- **Repair limit:** 3 cycles per PR, then Mike.
 - **Verification for every PR:** `./check.sh full`, plus `scripts/rls-local.sh test` for 1b–1d.
 - **Manual checks on staging:**
-  - **1b:** draft the roof fixture's job from both the Quotes form and chat; confirm the warning or the in-range result; try to send it unacknowledged by each path; acknowledge; send.
-  - **1c:** the same job with each provider first; a photo kept after a failover; the research cap hit on purpose.
-  - **1d:** answer and decline the questions; upload a sample supplier quotation; confirm part of it; check another business can't see it.
+  - **1b:** the roof fixture's job from the form and from chat; the warning or in-range result; delivery tried by each path with an error and with an unacknowledged warning; acknowledge, then send.
+  - **1c:** the same job with each provider first; a photo kept through a failover; the cap hit on purpose.
+  - **1d:** answer and decline the questions; upload a sample quotation; confirm part of it; check another business can't see it.
 - **The eval set (1c):**
-  - Mike's EPDM case, with his remembered range as testimony, plus fixtures for at least groundworks and carpentry.
-  - Run via "Test this model" (§1). Every model in the default chain must land in range, or warn, on every case.
+  - Mike's EPDM case (his range as testimony), plus fixtures for groundworks and carpentry.
+  - It runs via "Test this model". Every model in the default chain must land in range, or warn, on every case.
 
 ### Definition of done (beyond docs/DEFINITION_OF_DONE.md)
-- **The roof case:** the §A fixture returns lines whose £/m² is inside the comparable benchmark, or else a blocking warning names the range and its source. An over-£260/m² result can't reach a customer by any path in §D.
-- No labour line carries the model's price. Each one uses rows 1–4 of the labour table, with its label, or blocks.
-- Every material price shows its source, and the source's date where it has one.
-- The engine's checks are tested with fixed data and no model. The models are tested by the eval set. Codex reviews each PR (RED).
+- **The roof case:** the §A fixture returns a £/m² inside the comparable benchmark, or else a warning naming the range, source and date. That warning must be acknowledged by an owner before any §D path delivers the quote.
+- No labour line carries the model's price. Each uses labour rows 1–4, labelled, or is `price_missing`, an error that blocks delivery.
+- Every price shows its source, and the source's date where it has one. A missing price is never delivered as £0.
+- The engine is tested with fixed data and no model; the models by the eval set.
+- Each PR is reviewed independently: Codex reviews 1a, and Claude reviews 1b–1d.
 
-### §L. Codex packet review 1: where each finding is answered
+### §L. Review mappings
+
+**Packet review 1:**
 
 | Finding | Answer |
 |---|---|
-| 1 Server-side delivery gate | §D: one gate on every path, revision-bound acknowledgements, legacy handling, bypass, edit and concurrency tests |
-| 2 Concurrency-safe cap | §E: a durable draft identity, an atomic reservation, worst-cost settlement, PostgreSQL tests; what "research" includes |
-| 3 Comparable price basis | §A: required fields, the comparability rule, "not comparable", age rules, the roof fixture, Mike's range as testimony |
-| 4 Quotation privacy | §J: processor, location, aggregate-only data, schema test, uploads' pending state, retention and tenant tests |
-| 5 Resolution and arithmetic | §B: the labour and material tables, the factor order, conversion, zero overrides, markup, VAT, rounding, fixtures through save, reload and PDF |
-| 6 Chat presents unchecked prices | §F: one engine for both paths, no-evidence lines have no number, grounding tests |
-| 7 Persistence and PR order | §C migrations 054–056 with stable `line_key` and revisions; §K dependencies and each PR safe on its own |
-| 8 Images and search adapters | §G in 1c, with payload tests; evidence corrected (`gpt-6.1-sol`) |
-| 9 Trade-profile contract | §H: canonical table, trade test, vocabulary, job-region override, declined answers |
-| 10 Learning and checks rules | §I: explicit confirmation, thresholds, outliers, idempotent outcomes, decline reasons, `requested_by` tags, Aria's tools |
-| 11 Complete RED packet | §K: per-PR risk, builder and reviewer, branch, budget, dependencies, tests first, repair limit, verification and manual checks |
+| 1 Delivery gate | §D |
+| 2 Concurrency-safe cap | §E |
+| 3 Comparable basis | §A |
+| 4 Quotation privacy | §J |
+| 5 Resolution and arithmetic | §B |
+| 6 Chat shows unchecked prices | §F, §B (`price_missing`) |
+| 7 Persistence and PR order | §C, §K |
+| 8 Images and search adapters | §G |
+| 9 Trade profile | §H |
+| 10 Learning rules | §I |
+| 11 Complete packet | §K |
+
+**Packet review 2:**
+
+| Finding | Answer |
+|---|---|
+| 1 Markup doesn't match the calculator | §B: `unit_cost` is the selling price, `cost_basis` is new, markup applied once, past prices reused from `cost_basis`, fixtures through invoice conversion |
+| 2 Acknowledgement bypasses blockers | §D: errors can't be overridden, warnings are acknowledged; the roof rule is restated (owner-acknowledged, never unflagged); `price_missing` carried through the API and frontend |
+| 3 Fingerprint ignores meaning | §D: the fingerprint covers all evidence; acknowledgement takes the displayed revision; scope-only and race tests |
+| 4 Comparability and VAT | §A: `tax_basis` per record, normalised independently of the business; spec and scope matching; size band and minimum charge; regional-factor limits; fixtures |
+| 5 Undefined worst cost | §E: separate input/search/output bounds at the higher tier, enforced search limits, the cap's honest definition with overrun closing the draft, attempt rows with exactly-once settlement |
+| 6 RLS writes | §C: REVOKE ALL with no client policies (046 precedent); direct-client tests, including a non-owner in the same business |
+| 7 Missing storage and rate migration | §C: job_region, section evidence, decline_reason, markups, supplier matches and preferences, extracted lines; the `business_rates` backfill and mirror |
+| 8 Other line categories | §B: equipment, subcontract and other, each with its own order and markup |
+| 9 Upload processors | §J: `docs/PROCESSORS.md` confirmed by Mike, a chain restricted to it, redaction, minimised storage, retention, payload tests |
+| 10 Unsupported learning claims | §I: minimum counted after filtering; a conditional, truthful loss statement; `requested_by` verified |
+| 11 Dependencies and reviewers | §K: 1d depends on 1c; Aria's tools ship with their data; reviewers corrected in the DoD |
