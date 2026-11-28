@@ -95,11 +95,55 @@ These are already recorded separately:
 - Using the most capable models for estimating is worth its cost here: one won job pays for years of it.
 - The price per quote goes into the price catalogue at build time.
 
-## Decisions for Mike (when we start)
-1. Where the starting benchmark ranges come from: research them now (cited, dated) or have Mike supply the trades he quotes most.
-2. The starting retail-to-trade factor, and whether to allow one per supplier.
-3. Whether a warning blocks sending until acknowledged (proposed: yes), or only advises.
-4. The research cap per quote.
+## Decisions (Mike, 28 Nov 2026)
+
+### D1. Benchmarks: researched by region, for every trade we can cite, and labour rates too
+- **Research them now**, cited and dated, never the model's guess. The starting trades are the ones with published typical costs:
+  - roofing (flat by membrane: EPDM, GRP, felt; pitched re-roof; repairs);
+  - groundworks (excavation, footings, drainage, slabs);
+  - basic carpentry (studwork, doors, skirting, decking);
+  - plastering, brickwork, electrics (per point), plumbing (per fitting) and decorating, where sources are good enough.
+- **Labour rates by role and region:** labourer, apprentice, skilled tradesperson and specialist (e.g. roofer, electrician), daily and hourly.
+- **Regions:** the 12 UK ITL1 regions (London, South East, … Scotland, Wales, Northern Ireland). Published cost guides and ONS earnings data use them. Each figure has a source, a date and a region. A figure that isn't regional gets a published regional factor, labelled as such.
+- **This is knowledge Aria holds, not drop-downs.** The library is a versioned data file in the repo (`backend/data/quote_benchmarks/`). The engine and Aria read it; the user never has to browse it.
+
+### D2. Onboarding for trade users: two questions
+- When a business's industry is a trade: **"Which region do you work in?"** (suggested from the business address where there is one) and **"Which trades do you quote for?"**
+- Those answers narrow the benchmarks and the starting labour rates.
+- **Aria suggests; the user teaches; Aria remembers.**
+  - Aria starts from the regional figures.
+  - When the user corrects a rate or a price, Aria asks once: "Is £X/day your usual rate for a roofer?"
+  - A yes saves it to the business's own rates (§2), which always beat the regional figures from then on.
+  - Every saved rate can be seen and changed in Quote settings.
+- An existing business without these answers is asked the first time it drafts a quote.
+
+### D3. Retail vs trade: there's no reliable published average
+- **No authoritative published "trade price" list exists.** Trade discounts depend on the merchant, the account's age, the order size and negotiation. Rules of thumb vary widely by category; for example, timber and aggregates differ from branded products. Any single figure would be a guess presented as fact.
+- **Evidence instead:** Mike has offered past PGR builders' merchant quotations.
+  - Mike puts them in `~/Documents/BH-quote-research/merchant-quotes/`, **outside the repo**. They hold Mike's account details and are never committed.
+  - Claude compares each line with the same product's retail price at the time, where one can be found, and derives a **starting factor per material category** (e.g. timber, aggregates, membranes, plasterboard).
+  - Only the derived factors go into the repo, with the number of lines behind each and the date range, labelled **"starting assumption from sample quotations"**.
+- **Per business and per supplier:** the business can set its own factor overall, per category, or per supplier. Its own figures always win.
+- **Suggested material prices** are shown on every material line, marked "estimated: check", and are always editable.
+- **Upload your own supplier quotation** (PDF or photo, as well as CSV). This extends §3.1.
+  - The AI reads the quotation into lines: item, unit, price, supplier and date.
+  - **The user confirms them before anything is saved**, and they become that business's supplier prices.
+  - Each is dated. A price older than 90 days is marked "may be out of date".
+
+### D4. Warnings block sending
+- Yes: **block and warn.** The quote can't be sent or exported while a warning is unacknowledged. One click acknowledges it, with an optional note (§6).
+
+### D5. Research cap: 50p per quote
+- **50p of web research per quote**, adjustable on the admin page. This covers research only; the drafting call is costed separately under `quote`.
+- **Most quotes should need little research.** The regional library (D1) is researched once, at build time, not per quote. Per-quote research is only for materials with no user, supplier, past or library price.
+- **When the cap is reached,** the remaining lines are marked "estimated: check" without research, and the quote says so. It never silently stops.
+- The real cost per quote is measured on the eval set and goes into the price catalogue.
+
+### Delivery: four reviewable PRs, in order
+1. **QUOTE-1a, the data.** The regional benchmark and labour-rate library (D1) and the trade factors from Mike's quotations (D3), as versioned data with sources, plus the loader. Codex reviews the sources and the figures.
+2. **QUOTE-1b, the engine.** Business rates as numbers (§2), the price order (§3), the checks and blocking warnings (§4, D4), and the research cap (D5). Tested with fixed data, without a model. The roof case is the gate.
+3. **QUOTE-1c, the models and learning.** The provider chain (§1), learning from edits and won and lost quotes (§5), and "Aria remembers" (D2).
+4. **QUOTE-1d, onboarding and uploads.** The two onboarding questions (D2) and supplier-quotation upload (D3).
 
 ## Definition of done (beyond docs/DEFINITION_OF_DONE.md)
 - **The roof case:** an EPDM flat roof at Mike's area returns lines whose £/m² is inside the benchmark, or else shows a warning naming the range. The over-£260/m² outcome can't reach the customer unflagged.
