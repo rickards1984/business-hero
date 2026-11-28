@@ -72,7 +72,7 @@ class FakeStream:
                 if self.closed.wait(ai_chat.READ_TIMEOUT) and self.close_unblocks:
                     raise httpx.ReadError("closed")
                 raise httpx.ReadTimeout("no chunk")
-            if isinstance(item, Exception):
+            if isinstance(item, BaseException):
                 raise item
             if self.closed.is_set():
                 raise httpx.ReadError("closed")
@@ -371,7 +371,7 @@ def test_a_stalled_read_fails_the_attempt_at_the_read_timeout(chat, monkeypatch,
 @pytest.mark.parametrize("case", [
     "premature_eof_valid_json", "missing_id", "missing_name", "duplicate_index", "duplicate_id",
     "array_arguments", "scalar_arguments", "failure_after_one_call_finished"])
-def test_an_incomplete_or_malformed_openai_tool_call_fails_the_attempt(chat, monkeypatch, case):
+def test_an_incomplete_or_malformed_openai_tool_call_fails_the_attempt(chat, monkeypatch, held, case):
     choose(chat, monkeypatch, [("openai", "gpt-5"), ("xai", "grok-4.7")])
     chunks = {
         "premature_eof_valid_json": [ch(calls=[(0, "c1", "get_invoices", "{}")])],
@@ -386,8 +386,10 @@ def test_an_incomplete_or_malformed_openai_tool_call_fails_the_attempt(chat, mon
         "failure_after_one_call_finished": [ch(calls=[(0, "c1", "get_invoices", "{}")]),
                                             ch(calls=[(1, "c2", "get_invoices", "{")]), httpx.ReadError("reset")],
     }[case]
-    reply, events = run(chat, tools=TOOLS, openai_client=FakeOpenAI([oa_stream(*chunks), oa_text("ok")]))
+    reply, events = run(chat, tools=TOOLS, openai_client=FakeOpenAI([oa_stream(*chunks), oa_text("ok")]),
+                        budget_business="b1")
     assert reply.provider == "xai" and reply.tool_calls == []                # nothing from the bad attempt
+    assert len(held.admits) == len(held.settles) == 2 and held.settles[0][2] > 0
     assert kinds(events)[:2] == ["attempt_start", "attempt_failed"]
     assert chat.router._is_down("openai")
     complete = case in ("missing_id", "missing_name", "duplicate_index", "duplicate_id",
@@ -399,16 +401,19 @@ def test_an_incomplete_or_malformed_openai_tool_call_fails_the_attempt(chat, mon
         assert first["estimated"] is True
 
 
-@pytest.mark.parametrize("case", ["no_block_stop", "no_message_stop", "array_arguments"])
-def test_an_incomplete_or_malformed_anthropic_tool_call_fails_the_attempt(chat, monkeypatch, case):
+@pytest.mark.parametrize("case", ["no_block_stop", "no_message_stop", "array_arguments", "duplicate_id"])
+def test_an_incomplete_or_malformed_anthropic_tool_call_fails_the_attempt(chat, monkeypatch, held, case):
     choose(chat, monkeypatch, [("anthropic", "claude-opus-5-5"), ("openai", "gpt-5")])
     events = {"no_block_stop": a_events(*a_tool(0, "t1", "get_invoices", "{}", stop=False)),
               "no_message_stop": a_events(*a_tool(0, "t1", "get_invoices", "{}"), final=False),
-              "array_arguments": a_events(*a_tool(0, "t1", "get_invoices", "[1, 2]"))}[case]
+              "array_arguments": a_events(*a_tool(0, "t1", "get_invoices", "[1, 2]")),
+              "duplicate_id": a_events(*a_tool(0, "same", "get_invoices", "{}"),
+                                       *a_tool(1, "same", "get_invoices", "{}"))}[case]
     monkeypatch.setattr(chat.m, "_http", FakeHttp([FakeResponse(200, events)]))
-    reply, _ = run(chat, tools=TOOLS, openai_client=FakeOpenAI([oa_text("ok")]))
+    reply, _ = run(chat, tools=TOOLS, openai_client=FakeOpenAI([oa_text("ok")]), budget_business="b1")
     assert reply.provider == "openai" and reply.tool_calls == []
-    assert chat.recorded[0]["estimated"] is (case == "no_message_stop")
+    assert chat.recorded[0]["estimated"] is (case in ("no_message_stop", "duplicate_id"))
+    assert len(held.settles) == 2 and held.settles[0][1] is True and held.settles[0][2] > 0
     assert chat.router._is_down("anthropic")
 
 
@@ -422,12 +427,13 @@ def test_a_tool_call_truncated_at_the_limit_falls_over_without_tripping(chat, mo
 
 
 @pytest.mark.parametrize("usage_arrives", [True, False])
-def test_text_only_truncation_keeps_the_reply_without_fallback(chat, monkeypatch, usage_arrives):
+def test_text_only_truncation_keeps_the_reply_without_fallback(chat, monkeypatch, held, usage_arrives):
     choose(chat, monkeypatch, [("openai", "gpt-5"), ("xai", "grok-4.7")])
     chunks = [ch("Half an ans"), ch(finish="length")] + ([usage_chunk(70, 9)] if usage_arrives else [])
     fake = FakeOpenAI([oa_stream(*chunks)])
-    reply, events = run(chat, openai_client=fake)
+    reply, events = run(chat, openai_client=fake, budget_business="b1")
     assert (reply.content, reply.truncated, reply.provider) == ("Half an ans", True, "openai")
+    assert len(held.settles) == 1 and kinds(events) == ["attempt_start", "done"]
     assert len(fake.calls) == 1 and not chat.router._is_down("openai")
     assert chat.recorded[0]["estimated"] is (not usage_arrives)
     if not usage_arrives:
@@ -455,6 +461,46 @@ def test_openai_usage_before_finish_is_not_final(chat):
     with pytest.raises(chat.router.AllProvidersFailed):
         run(chat, openai_client=FakeOpenAI([stream]))
     assert chat.recorded[0]["estimated"] is True
+
+
+def test_openai_usage_before_a_later_finish_does_not_become_final(chat):
+    reply, _ = run(chat, openai_client=FakeOpenAI([oa_stream(ch("x"), usage_chunk(5, 5), ch(finish="stop"))]))
+    assert reply.content == "x"
+    assert chat.recorded[0]["estimated"] is True and chat.recorded[0]["input_tokens"] != 5
+
+
+@pytest.mark.parametrize("arguments", [None, "  "])
+def test_an_openai_tool_call_without_arguments_fails_the_attempt(chat, monkeypatch, arguments):
+    choose(chat, monkeypatch, [("openai", "gpt-5"), ("xai", "grok-4.7")])
+    bad = oa_stream(ch(calls=[(0, "c1", "get_invoices", arguments)]), ch(finish="tool_calls"), usage_chunk())
+    reply, _ = run(chat, tools=TOOLS, openai_client=FakeOpenAI([bad, oa_text("ok")]))
+    assert reply.provider == "xai" and reply.tool_calls == []
+
+
+@pytest.mark.parametrize("fragments", [(), ("",)])
+def test_an_anthropic_tool_with_its_own_empty_object_and_no_input_is_complete(chat, monkeypatch, fragments):
+    choose(chat, monkeypatch, [("anthropic", "claude-opus-5-5")])
+    monkeypatch.setattr(chat.m, "_http", FakeHttp([FakeResponse(200, a_events(
+        *a_tool(0, "t1", "get_invoices", *fragments), stop_reason="tool_use"))]))
+    reply, _ = run(chat, tools=TOOLS)
+    assert reply.tool_calls == [{"id": "t1", "name": "get_invoices", "arguments": "{}"}]
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_a_tool_call_cut_off_mid_json_is_truncated_not_an_outage(chat, monkeypatch, held, provider):
+    if provider == "openai":
+        choose(chat, monkeypatch, [("openai", "gpt-5"), ("xai", "grok-4.7")])
+        cut = oa_stream(ch(calls=[(0, "c1", "get_invoices", '{"status": "ov')]), ch(finish="length"), usage_chunk())
+        reply, _ = run(chat, tools=TOOLS, openai_client=FakeOpenAI([cut, oa_text("ok")]), budget_business="b1")
+        assert reply.provider == "xai"
+    else:
+        choose(chat, monkeypatch, [("anthropic", "claude-opus-5-5"), ("openai", "gpt-5")])
+        monkeypatch.setattr(chat.m, "_http", FakeHttp([FakeResponse(200, a_events(
+            *a_tool(0, "t1", "get_invoices", '{"status": "ov', stop=False), stop_reason="max_tokens"))]))
+        reply, _ = run(chat, tools=TOOLS, openai_client=FakeOpenAI([oa_text("ok")]), budget_business="b1")
+        assert reply.provider == "openai"
+    assert not chat.router._is_down(provider) and chat.recorded[0]["estimated"] is False
+    assert len(held.settles) == 2
 
 
 def test_a_failed_ledger_write_still_settles_as_unrecorded(chat, monkeypatch, held):
@@ -575,18 +621,65 @@ def test_cancel_between_providers_sends_nothing_more(chat, monkeypatch, held):
     assert len(fake.calls) == 1 and len(chat.recorded) == 1 and len(held.settles) == 1
 
 
-def test_cancel_just_before_return_is_a_cancel(chat, monkeypatch, held):
+def test_a_cancel_at_done_is_a_cancel_billed_at_worst(chat, monkeypatch, held):
+    cancel = threading.Event()
+
+    def on_event(e):
+        if e["type"] == "done":
+            cancel.set()                                              # before the commit point
+    with pytest.raises(chat.m.Cancelled):
+        chat.m.turn_stream("chat", business_id="b1", messages=HI, on_event=on_event, cancel=cancel,
+                           openai_client=FakeOpenAI([oa_text("done")]), budget_business="b1")
+    (row,) = chat.recorded
+    assert row["estimated"] is True and (row["input_tokens"], row["output_tokens"]) == worst(chat, "openai", "gpt-5")
+    assert len(held.settles) == 1 and not chat.router._is_down("openai")
+
+
+def test_a_cancel_during_the_ledger_write_keeps_the_completed_reply(chat, monkeypatch, held):
+    """The ledger write is the commit point (turn_stream's docstring): the
+    reply is complete and billed at its final usage, so it is returned."""
     cancel = threading.Event()
     real = chat.m._record
 
     def record(business_id, **kw):
-        cancel.set()                                                  # set while the reply is being recorded
+        cancel.set()
         return real(business_id, **kw)
     monkeypatch.setattr(chat.m, "_record", record)
+    reply = chat.m.turn_stream("chat", business_id="b1", messages=HI, on_event=lambda e: None, cancel=cancel,
+                               openai_client=FakeOpenAI([oa_text("done")]), budget_business="b1")
+    assert reply.content == "done"
+    (row,) = chat.recorded
+    assert (row["input_tokens"], row["output_tokens"], row["estimated"]) == (100, 20, False)
+    assert len(held.settles) == 1
+
+
+def test_a_cancel_at_attempt_start_sends_nothing(chat, monkeypatch, held):
+    cancel = threading.Event()
+    fake = FakeOpenAI([oa_text("never")])
+
+    def on_event(e):
+        if e["type"] == "attempt_start":
+            raise RuntimeError("consumer gone")                       # treated as a cancel
     with pytest.raises(chat.m.Cancelled):
-        chat.m.turn_stream("chat", business_id="b1", messages=HI, on_event=lambda e: None, cancel=cancel,
-                           openai_client=FakeOpenAI([oa_text("done")]), budget_business="b1")
-    assert len(chat.recorded) == 1 and len(held.settles) == 1
+        chat.m.turn_stream("chat", business_id="b1", messages=HI, on_event=on_event, cancel=cancel,
+                           openai_client=fake, budget_business="b1")
+    assert fake.calls == [] and chat.recorded == []
+    assert held.settles == [(held.admits[0], True, 0.0)]
+
+
+class Boom(BaseException):
+    pass
+
+
+def test_an_exit_outside_exception_after_sending_is_still_recorded_once(chat, monkeypatch, held):
+    fake = FakeOpenAI([oa_stream(ch("a"), Boom())])
+    with pytest.raises(Boom):
+        run(chat, openai_client=fake, budget_business="b1")
+    (row,) = chat.recorded
+    assert row["estimated"] is True and (row["input_tokens"], row["output_tokens"]) == worst(chat, "openai", "gpt-5")
+    (w, recorded, pence), = held.settles
+    assert recorded is True and pence > 0
+    assert fake.streams[0].close_calls == 1
 
 
 def test_a_cancel_before_anything_is_sent_bills_nothing(chat, monkeypatch, held):
@@ -638,6 +731,183 @@ def test_queue_events_drops_events_after_stop(chat):
         await asyncio.sleep(0.05)
         return [queue.get_nowait() for _ in range(queue.qsize())]
     assert asyncio.run(main()) == [{"n": 1}]
+
+
+# ------------------------------------- the real SDK and httpx objects ---
+# Review 1, finding 7: the fakes above never exercise the installed OpenAI SDK's
+# Stream or httpx's streamed response. These drive both through
+# httpx.MockTransport, so nothing reaches the network.
+
+class Body(httpx.SyncByteStream):
+    def __init__(self, parts):
+        self.parts, self.closed = list(parts), False
+
+    def __iter__(self):
+        for part in self.parts:
+            if isinstance(part, BaseException):
+                raise part
+            yield part
+
+    def close(self):
+        self.closed = True
+
+
+def sse(*objects, done=True):
+    out = [("data: " + json.dumps(o) + "\n\n").encode() for o in objects]
+    return out + ([b"data: [DONE]\n\n"] if done else [])
+
+
+def oa_json_chunk(content=None, calls=None, finish=None):
+    delta = {}
+    if content is not None:
+        delta["content"] = content
+    if calls:
+        delta["tool_calls"] = [{"index": i, **({"id": cid} if cid else {}), "type": "function",
+                                "function": {**({"name": n} if n else {}), "arguments": a}} for i, cid, n, a in calls]
+    return {"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "gpt-5",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+
+def oa_json_usage(i=100, o=20):
+    return {"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "gpt-5", "choices": [],
+            "usage": {"prompt_tokens": i, "completion_tokens": o, "total_tokens": i + o}}
+
+
+def real_openai(body, seen=None):
+    from openai import OpenAI
+
+    def handler(request):
+        if seen is not None:
+            seen.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
+
+    def factory(**kw):
+        return OpenAI(**kw, http_client=httpx.Client(transport=httpx.MockTransport(handler), timeout=kw["timeout"]))
+    return factory
+
+
+def test_the_installed_openai_sdk_streams_text_and_tool_calls(chat):
+    body = Body(sse(oa_json_chunk("Lo"), oa_json_chunk("oking."),
+                    oa_json_chunk(calls=[(0, "call_1", "get_invoices", '{"status": ')]),
+                    oa_json_chunk(calls=[(0, None, None, '"overdue"}')]),
+                    oa_json_chunk(finish="tool_calls"), oa_json_usage()))
+    seen = []
+    reply, events = run(chat, tools=TOOLS, openai_client=real_openai(body, seen))
+    assert reply.content == "Looking." and texts(events) == "Looking."
+    assert reply.tool_calls == [{"id": "call_1", "name": "get_invoices", "arguments": '{"status": "overdue"}'}]
+    assert seen[0]["stream"] is True and seen[0]["stream_options"] == {"include_usage": True}
+    assert chat.recorded[0]["estimated"] is False and body.closed
+
+
+def test_the_installed_openai_sdk_stream_is_closed_on_an_early_exit(chat, monkeypatch):
+    choose(chat, monkeypatch, [("openai", "gpt-5"), ("xai", "grok-4.7")])
+    body = Body(sse(oa_json_chunk(calls=[(0, "c1", "get_invoices", "{}")]),
+                    oa_json_chunk(calls=[(0, "c2", "get_invoices", "{}")]),      # a duplicate index: fails here
+                    oa_json_chunk(finish="tool_calls"), oa_json_usage()))
+    good = Body(sse(oa_json_chunk("ok"), oa_json_chunk(finish="stop"), oa_json_usage()))
+    bodies = [body, good]
+    from openai import OpenAI
+
+    def factory(**kw):
+        b = bodies.pop(0)
+        return OpenAI(**kw, http_client=httpx.Client(transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=b)), timeout=kw["timeout"]))
+    reply, _ = run(chat, tools=TOOLS, openai_client=factory)
+    assert reply.provider == "xai" and body.closed and good.closed
+
+
+def test_with_the_sdk_profit_hook_installed_a_stream_is_recorded_once(chat, monkeypatch):
+    from openai.resources.chat import completions
+    from services import profit_guard
+    monkeypatch.setattr(completions.Completions, "create", completions.Completions.create)   # restored afterwards
+    from services import ai_costs
+    hook = []
+    monkeypatch.setattr(ai_costs, "record", lambda *a, **k: hook.append(k))          # the hook's own ledger write
+    monkeypatch.setattr(profit_guard, "_engine", lambda: (_ for _ in ()).throw(AssertionError("hook reached the DB")))
+    profit_guard.install_openai_hook()
+    assert getattr(completions.Completions.create, "_profit_wrapped", False)
+    body = Body(sse(oa_json_chunk("Hi"), oa_json_chunk(finish="stop"), oa_json_usage()))
+    run(chat, openai_client=real_openai(body))
+    assert hook == [] and len(chat.recorded) == 1
+
+
+def real_anthropic(monkeypatch, chat, *bodies):
+    queue = list(bodies)
+
+    def handler(request):
+        status, body = queue.pop(0)
+        return httpx.Response(status, headers={"content-type": "text/event-stream"}, stream=body)
+    monkeypatch.setattr(chat.m, "_TRANSPORT", httpx.MockTransport(handler))
+    monkeypatch.setattr(chat.m, "_http", chat.m._Http())
+
+
+def test_the_real_httpx_stream_reads_anthropic_events_and_closes(chat, monkeypatch):
+    choose(chat, monkeypatch, [("anthropic", "claude-opus-5-5")])
+    body = Body(sse(*a_events(*a_text(0, "Hel", "lo")), done=False))
+    real_anthropic(monkeypatch, chat, (200, body))
+    reply, events = run(chat)
+    assert reply.content == "Hello" and texts(events) == "Hello" and body.closed
+    assert (chat.recorded[0]["input_tokens"], chat.recorded[0]["output_tokens"]) == (300, 40)
+
+
+def test_the_real_httpx_stream_is_closed_on_a_refusal_and_on_a_failure(chat, monkeypatch):
+    choose(chat, monkeypatch, [("anthropic", "claude-opus-5-5"), ("openai", "gpt-5")])
+    refused = Body([b'{"error": "bad"}'])
+    real_anthropic(monkeypatch, chat, (400, refused))
+    run(chat, openai_client=FakeOpenAI([oa_text("ok")]))
+    assert refused.closed and not chat.router._is_down("anthropic")
+    failing = Body(sse(*a_events(*a_text(0, "Part"), final=False), done=False) + [httpx.ReadError("reset")])
+    real_anthropic(monkeypatch, chat, (200, failing))
+    run(chat, openai_client=FakeOpenAI([oa_text("ok")]))
+    assert failing.closed and chat.router._is_down("anthropic")
+
+
+# -------------------------------------------- Anthropic usage under cancel ---
+
+def test_an_anthropic_cancel_after_message_start_is_billed_at_worst(chat, monkeypatch, held):
+    monkeypatch.setattr(chat.m, "READ_TIMEOUT", 1.5)
+    choose(chat, monkeypatch, [("anthropic", "claude-opus-5-5"), ("openai", "gpt-5")])
+    response = FakeResponse(200, a_events(*a_text(0, "Hel"), final=False) + [Stall()])
+    monkeypatch.setattr(chat.m, "_http", FakeHttp([response]))
+    events, outcome, took = consume(chat, on_first_text=True, budget_business="b1")
+    assert outcome == "Cancelled" and took < 1.0 and response.close_calls >= 1
+    (row,) = chat.recorded
+    assert row["estimated"] is True and (row["input_tokens"], row["output_tokens"]) == \
+        worst(chat, "anthropic", "claude-opus-5-5")
+    assert len(held.settles) == 1 and not chat.router._is_down("anthropic")
+
+
+def test_an_anthropic_failure_after_an_intermediate_message_delta_is_billed_at_worst(chat, monkeypatch):
+    choose(chat, monkeypatch, [("anthropic", "claude-opus-5-5"), ("openai", "gpt-5")])
+    events = a_events(*a_text(0, "Part"), final=False) + [
+        {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 10}}, httpx.ReadError("reset")]
+    monkeypatch.setattr(chat.m, "_http", FakeHttp([FakeResponse(200, events)]))
+    run(chat, openai_client=FakeOpenAI([oa_text("ok")]))
+    first = chat.recorded[0]
+    assert first["estimated"] is True and (first["input_tokens"], first["output_tokens"]) != (300, 10)
+    assert (first["input_tokens"], first["output_tokens"]) == worst(chat, "anthropic", "claude-opus-5-5")
+
+
+def test_a_cancelled_worker_ends_by_its_own_timeout(chat, monkeypatch, held):
+    """§5: after the caller is released, the worker itself ends no later than
+    its read timeout (close ineffective), measured, not assumed."""
+    monkeypatch.setattr(chat.m, "READ_TIMEOUT", 1.0)
+    ended = {}
+    real = chat.m.turn_stream
+
+    def tracked(*a, **k):
+        try:
+            return real(*a, **k)
+        finally:
+            ended["at"] = time.monotonic()
+    monkeypatch.setattr(chat.m, "turn_stream", tracked)
+    stream = oa_stream(ch("Hel"), Stall(), close_unblocks=False)
+    started = time.monotonic()
+    events, outcome, took = consume(chat, on_first_text=True, openai_client=FakeOpenAI([stream]),
+                                    budget_business="b1")
+    assert outcome == "Cancelled" and took < 1.0
+    assert "at" in ended and ended["at"] - started < chat.m.READ_TIMEOUT + 1.0
+    assert len(held.settles) == 1 and not threads_named()
 
 
 # ------------------------------------------------------------ unchanged ---
