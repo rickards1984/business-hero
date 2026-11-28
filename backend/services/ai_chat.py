@@ -589,14 +589,14 @@ def _complete_call(provider, call, usage):
     an Anthropic block whose own start carried an object and no deltas."""
     if not call.get("id") or not call.get("name"):
         raise ai_router.ProviderError(f"{provider}: a tool call came without its id or name", usage=usage)
-    raw = "".join(call.get("arguments") or []).strip()
-    if raw:
+    raw = "".join(call.get("arguments") or [])
+    if raw.strip():
         try:
             value = json.loads(raw)
         except ValueError as exc:
             raise ai_router.ProviderError(f"{provider}: a tool call's arguments are not JSON", usage=usage) from exc
-    elif isinstance(call.get("initial"), dict):
-        value = call["initial"]
+    elif raw == "" and isinstance(call.get("initial"), dict):
+        value = call["initial"]                 # no argument stream at all (or only empty fragments)
     else:
         raise ai_router.ProviderError(f"{provider}: a tool call came without arguments", usage=usage)
     if not isinstance(value, dict):
@@ -811,7 +811,8 @@ _STREAM_ADAPTERS = {"openai": _openai_stream, "xai": _openai_stream, "anthropic"
 
 
 def turn_stream(task: str, *, business_id, messages: list, tools: Optional[list] = None, timeout: float = 120.0,
-                openai_client=None, purpose: Optional[str] = None, budget_business=None, on_event, cancel):
+                openai_client=None, purpose: Optional[str] = None, budget_business=None, on_event, cancel,
+                _committing=None):
     """`turn`, streamed (MSG-0 §2). Calls `on_event` in this thread with
     attempt_start / text_delta / attempt_failed / done; returns what `turn`
     returns; raises what `turn` raises, plus Cancelled.
@@ -898,6 +899,8 @@ def turn_stream(task: str, *, business_id, messages: list, tools: Optional[list]
             if failure is not None:
                 got = _tokens(failure.usage)
                 note(got or worst, got is None)
+                if cancel.is_set():             # cancelled while recording: no breaker, no fallback (§5)
+                    raise Cancelled()
                 if not isinstance(failure, Truncated):
                     ai_router._trip(provider)
                 tried.append(f"{provider}/{model}")
@@ -908,6 +911,8 @@ def turn_stream(task: str, *, business_id, messages: list, tools: Optional[list]
             if cancel.is_set():                 # cancelled up to the commit point
                 raise Cancelled()
             got = _tokens(usage)
+            if _committing is not None:
+                _committing.set()               # turn_stream_async waits briefly for a committing reply
             note(got or worst, got is None)     # the commit point
             reply.provider, reply.model = provider, model
             return reply
@@ -935,6 +940,7 @@ def queue_events(loop, queue, stop=None):
 
 
 _FAILED = object()
+COMMIT_WAIT = 0.5           # seconds a cancel waits for a reply already being recorded (inside the 1 s bound)
 
 
 async def turn_stream_async(task: str, *, cancel, **kwargs):
@@ -950,16 +956,35 @@ async def turn_stream_async(task: str, *, cancel, **kwargs):
     stop = threading.Event()
     put = queue_events(loop, queue, stop)
 
+    committing = threading.Event()
+
     def work():
         try:
-            reply = turn_stream(task, on_event=put, cancel=stop, **kwargs)
+            reply = turn_stream(task, on_event=put, cancel=stop, _committing=committing, **kwargs)
         except BaseException as exc:            # noqa: BLE001 - handed to the consumer or logged
             if stop.is_set():
                 logger.info("[AI] a cancelled stream's worker ended: %s", type(exc).__name__)
                 return
             put((_FAILED, exc))
             return
-        put({"type": "reply", "reply": reply})
+        # The committed reply is delivered even after a cancel (the commit point, §5).
+        loop.call_soon_threadsafe(queue.put_nowait, {"type": "reply", "reply": reply})
+
+    async def committed_reply():
+        """On cancel: a reply already past its commit point is the round's
+        result. Waits at most COMMIT_WAIT for its ledger write to finish."""
+        if not committing.is_set():
+            return None
+        deadline = loop.time() + COMMIT_WAIT
+        while loop.time() < deadline:
+            while not queue.empty():
+                item = queue.get_nowait()
+                if isinstance(item, dict) and item.get("type") == "reply":
+                    return item
+            if worker.done() and queue.empty():
+                return None
+            await asyncio.sleep(0.01)
+        return None
 
     worker = asyncio.ensure_future(asyncio.to_thread(work))
     cancelled = asyncio.ensure_future(cancel.wait())
@@ -967,6 +992,11 @@ async def turn_stream_async(task: str, *, cancel, **kwargs):
     try:
         while True:
             if cancel.is_set():
+                stop.set()
+                reply = await committed_reply()
+                if reply is not None:
+                    yield reply
+                    return
                 raise Cancelled()
             if queue.empty():
                 if worker.done():

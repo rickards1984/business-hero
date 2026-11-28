@@ -910,6 +910,68 @@ def test_a_cancelled_worker_ends_by_its_own_timeout(chat, monkeypatch, held):
     assert len(held.settles) == 1 and not threads_named()
 
 
+# ------------------------------------------------- code review 2 ---
+
+def test_async_a_cancel_during_the_ledger_write_delivers_the_committed_reply(chat, monkeypatch, held):
+    """Review 2, finding 1: the commit point holds through turn_stream_async."""
+    real = chat.m._record
+    box = {}
+
+    def record(business_id, **kw):
+        box["loop"].call_soon_threadsafe(box["cancel"].set)          # the consumer cancels mid-write
+        time.sleep(0.1)
+        return real(business_id, **kw)
+    monkeypatch.setattr(chat.m, "_record", record)
+
+    async def main():
+        box["loop"], box["cancel"] = asyncio.get_running_loop(), asyncio.Event()
+        out = []
+        async for e in chat.m.turn_stream_async("chat", business_id="b1", messages=HI, cancel=box["cancel"],
+                                                openai_client=FakeOpenAI([oa_text("done")]), budget_business="b1"):
+            out.append(e)
+        return out
+    events = asyncio.run(main())
+    assert events[-1]["type"] == "reply" and events[-1]["reply"].content == "done"
+    (row,) = chat.recorded
+    assert (row["input_tokens"], row["output_tokens"], row["estimated"]) == (100, 20, False)
+    assert len(held.settles) == 1
+
+
+def test_async_a_cancel_before_the_commit_is_still_cancelled(chat, monkeypatch, held):
+    monkeypatch.setattr(chat.m, "READ_TIMEOUT", 1.5)
+    events, outcome, took = consume(chat, on_first_text=True,
+                                    openai_client=FakeOpenAI([oa_stream(ch("Hel"), Stall())]), budget_business="b1")
+    assert outcome == "Cancelled" and took < 1.0
+
+
+def test_a_cancel_while_a_failure_is_recorded_never_trips_the_breaker(chat, monkeypatch, held):
+    """Review 2, finding 2."""
+    choose(chat, monkeypatch, [("openai", "gpt-5"), ("xai", "grok-4.7")])
+    cancel = threading.Event()
+    real = chat.m._record
+
+    def record(business_id, **kw):
+        cancel.set()
+        return real(business_id, **kw)
+    monkeypatch.setattr(chat.m, "_record", record)
+    fake = FakeOpenAI([StatusError(500), oa_text("never")])
+    with pytest.raises(chat.m.Cancelled):
+        chat.m.turn_stream("chat", business_id="b1", messages=HI, on_event=lambda e: None, cancel=cancel,
+                           openai_client=fake, budget_business="b1")
+    assert not chat.router._is_down("openai") and len(fake.calls) == 1
+    assert len(chat.recorded) == 1 and len(held.settles) == 1
+
+
+@pytest.mark.parametrize("fragments,ok", [(("   ",), False), (("", " "), False), (("",), True), ((), True)])
+def test_whitespace_only_anthropic_arguments_are_refused(chat, monkeypatch, fragments, ok):
+    """Review 2, finding 3: the start's own object stands only when no argument text came."""
+    choose(chat, monkeypatch, [("anthropic", "claude-opus-5-5"), ("openai", "gpt-5")])
+    monkeypatch.setattr(chat.m, "_http", FakeHttp([FakeResponse(200, a_events(
+        *a_tool(0, "t1", "get_invoices", *fragments), stop_reason="tool_use"))]))
+    reply, _ = run(chat, tools=TOOLS, openai_client=FakeOpenAI([oa_text("ok")]))
+    assert (reply.provider == "anthropic") is ok
+
+
 # ------------------------------------------------------------ unchanged ---
 
 def test_turn_is_unchanged():
