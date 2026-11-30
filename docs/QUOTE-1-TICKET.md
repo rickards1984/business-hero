@@ -1,6 +1,6 @@
 # QUOTE-1: an estimator that wins work (RED: prices customers act on), v3.3
 
-**v2 (28 Nov 2026)** added Mike's decisions (D1–D5) and a contract answering Codex packet review 1. **v3.1 (30 Nov 2026)** added D6 and §M (living prices); **v3.2** answered Codex §M review 1 and **v3.3** answers §M review 2 (`audits/QUOTE-1-CODEX-M-REVIEW-{1,2}.md`, mapped in §L). **v3** answers packet review 2 (`audits/QUOTE-1-CODEX-PACKET-REVIEW-{1,2}.md`; mappings in §L). **Where the intent sections and the contract differ, the contract governs.**
+**v2 (28 Nov 2026)** added Mike's decisions (D1–D5) and a contract answering Codex packet review 1. **v3.1 (30 Nov 2026)** added D6 and §M (living prices); **v3.2** answered Codex §M review 1 and **v3.3** answers §M review 2; §M review 3 is escalated (§M.E) (`audits/QUOTE-1-CODEX-M-REVIEW-{1,2}.md`, mapped in §L). **v3** answers packet review 2 (`audits/QUOTE-1-CODEX-PACKET-REVIEW-{1,2}.md`; mappings in §L). **Where the intent sections and the contract differ, the contract governs.**
 
 **North Star:** P2 and P8 (trust over cleverness: a wrong price costs more than a missing feature), P4 (the owner decides), P5 (what Aria learns is visible and editable), P7 (every call through the router), P9 (one business, sealed).
 
@@ -597,6 +597,11 @@ Codex is right that §E's figure is an **estimate**. Web search returns pages wh
   - Timeouts: 10 s to connect, 30 s to read. Downloads are capped at 10 MB.
   - Parsing is read-only, with limits on sheets, rows and cells.
   - No business data is ever sent.
+- **Recovery (review 3, finding 4, folded in):**
+  - Every run first resumes any release still `candidate`, whatever its age and whether or not it was just discovered.
+  - Operational failures (a timeout, a network error, a crash) leave a release `candidate` with an attempt count and the last error, to be retried. Only structural failures make it `invalid`.
+  - Approval and promotion are idempotent: re-running either on a release already in that state changes nothing.
+  - **Tests:** a crash after the candidate is stored and before validation; a crash before promotion; an unfinished release older than the newest two.
 - **Staleness:** M1's 4-month rule suspends uplift, and the admin is alerted.
 - **Tests:**
   - a restart after the 20th;
@@ -700,6 +705,23 @@ Codex is right that §E's figure is an **estimate**. Web search returns pages wh
   - the cap is reached across a re-check;
   - uplift is switched off and the evidence is old (research isn't triggered for evidence still in a "used" or "uplifted" column);
   - labour is never researched.
+
+### §M.E Escalated to Mike (§M review 3; repair cycles exhausted)
+Codex's review 3 resolved most of reviews 1 and 2. Four points remain, all about **what happens when two things happen at once, or after a quote has been sent**. They concern 1b and 1e only. **1a (the price library) doesn't depend on any of them.**
+
+1. **When a quote counts as "issued"** (finding 1).
+   - Today, a draft can be turned into a PDF or invoice without being sent, and a quote that's sent, edited and re-sent needs its own frozen copy each time.
+   - **Proposed rule:** every customer-facing action (send, email, WhatsApp, clean PDF, convert to invoice, messenger export) is an "issue" that freezes that revision. Only a revision that was actually delivered, or whose PDF was actually produced, counts. A failed send freezes nothing, and a retry issues again.
+2. **Checking and acting on a consistent view of prices** (finding 2).
+   - **Proposed rule:** the check reads its evidence under the same `FOR SHARE` locks as the gate, and saves the check in that same transaction. A nudge action validates and saves in one transaction under the same lock order. A recorded source that's missing fails validation.
+3. **Two price imports at the same moment** (finding 3).
+   - **Proposed rule:** a PostgreSQL advisory lock keyed on (business, supplier, item key, unit, pack size) is taken before any observation change, then the winner is recomputed. A multi-item import takes its locks in sorted key order.
+4. **Correcting a price that's already been corrected** (finding 5).
+   - **Proposed rule:** separate *which source line* an observation came from (unique) from *which revision* of it this is (a revision number). A correction adds a revision; a replay of the same import is a no-op.
+
+**Mike's choice:**
+- **(a), recommended:** approve one more Codex review of these four rules once they're written in.
+- **(b):** defer 1e's price history and nudges (M5, M7) to a later ticket, keeping uplift and the gate (M1–M4, M6) in 1b. Points 3 and 4 then move with them, and points 1 and 2 still need (a).
 
 **M9. Storage summary.**
 - **1b, migration 054:** `quotes` gains `issued_revision` and `issued_snapshot` jsonb (M3).
