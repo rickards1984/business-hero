@@ -227,6 +227,15 @@ scripts/rls-local.sh test
 - the real-tools test passes;
 - the rest are red on the missing module.
 
+### Codex test review 3: folded in (Codex: "can be folded in without another standalone test-review cycle")
+
+| Finding | Answer |
+|---|---|
+| 1 Real tools exit early | Each tool now gets valid arguments for its own job, plus the injected `assistant_name`, and the records it needs (an email account and message, an overdue invoice, a quote). Each reaches its normal result: four stored approval cards, counted per type, a reply draft (only the AI call is faked) and "ready to send" for the quote. Nothing writes `business_settings`, and every key is unchanged. **Passes on local PostgreSQL.** |
+| 2 Page fixture and Save selector | The invoice-chasing settings load successfully, so the page renders normally ("Save rules" present, no load error). The name's button is found with `/^save$/i`, and the only PUT goes to `/v1/business/assistant-name` |
+
+**Status:** the 2a tests are ready for implementation. The evidence from each run goes to Codex's implementation review.
+
 ## Completion evidence (filled in by the builder)
 
 - `./check.sh full` output:

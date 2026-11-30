@@ -48,6 +48,10 @@ function installFetch(mode: 'auto' | 'manual') {
         if (body.name === null) delete server.names[who]; else server.names[who] = body.name;
         return json(200, { assistant_name: server.names[who] ?? 'Aria' });
       }
+      if (url.endsWith('/v1/automations/invoice-chasing') && method === 'GET') {
+        return json(200, { enabled: false, first_after_days: 7, every_days: 7, max_auto_stage: 3,
+                           start_hour: 9, end_hour: 17 });                  // the page's normal load
+      }
       return json(404, { detail: 'not found' });
     };
     if (mode === 'auto') return Promise.resolve(respond());
@@ -150,7 +154,7 @@ describe('AssistantNameField', () => {
     installFetch('auto');
     renderWith(<Page />);
     fireEvent.change(screen.getByLabelText(/assistant's name/i), { target: { value: 'Max' } });
-    fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
     await waitFor(() => expect(screen.getByTestId('name').textContent).toBe('Max'));
     const puts = (fetch as any).mock.calls.filter((c: any[]) => (c[1]?.method || 'GET') === 'PUT');
     expect(puts.length).toBe(1);
@@ -163,7 +167,7 @@ describe('AssistantNameField', () => {
     await waitFor(() => expect(pending.length).toBe(1));                     // the first GET
     await act(async () => { pending.shift()!.resolve(new Response()); });
     fireEvent.change(screen.getByLabelText(/assistant's name/i), { target: { value: 'Max' } });
-    fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
     await waitFor(() => expect(pending.some((r) => r.method === 'PUT')).toBe(true));
     const put = pending.splice(pending.findIndex((r) => r.method === 'PUT'), 1)[0];
     await act(async () => { put.resolve(new Response()); });
@@ -179,7 +183,7 @@ describe('AssistantNameField', () => {
     renderWith(<Page />);
     await waitFor(() => expect(screen.getByTestId('name').textContent).toBe('Max'));
     fireEvent.change(screen.getByLabelText(/assistant's name/i), { target: { value: 'Siri' } });
-    fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain("can't be used"));
     expect(screen.getByTestId('name').textContent).toBe('Max');
   });
@@ -199,7 +203,7 @@ describe('AssistantNameField', () => {
     installFetch('auto');
     const first = renderWith(<Page />);
     fireEvent.change(screen.getByLabelText(/assistant's name/i), { target: { value: 'Max' } });
-    fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
     await waitFor(() => expect(screen.getByTestId('name').textContent).toBe('Max'));
     first.unmount();
     renderWith(<Name />);                                                   // new client = page reload
@@ -209,10 +213,14 @@ describe('AssistantNameField', () => {
   it('is mounted on the real /settings/aria page and works there', async () => {
     installFetch('auto');
     renderWith(<><Name /><AriaAutomationsSettings /></>);
-    const field = await screen.findByLabelText(/assistant's name/i);
+    await screen.findByRole('button', { name: 'Save rules' });             // the page loaded normally
+    expect(screen.queryByText(/could not be loaded/i)).toBeNull();
+    const field = screen.getByLabelText(/assistant's name/i);
     fireEvent.change(field, { target: { value: 'Max' } });
-    fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^save$/i }));       // the name's Save, not "Save rules"
     await waitFor(() => expect(screen.getByTestId('name').textContent).toBe('Max'));
+    const puts = (fetch as any).mock.calls.filter((c: any[]) => (c[1]?.method || 'GET') === 'PUT');
+    expect(puts.map((c: any[]) => c[0])).toEqual([expect.stringMatching(/\/v1\/business\/assistant-name$/)]);
     expect(screen.getByRole('button', { name: 'Reset to Aria' })).toBeTruthy();
   });
 

@@ -284,18 +284,49 @@ def test_all_three_writers_queued_on_one_row_end_consistent(pg):
 
 # ------------------------------------------- the real chat tools can't rename (§7) ---
 
+def _prerequisites(pg):
+    """Synthetic rows each real tool needs to reach its normal path."""
+    ids = {k: str(uuid.uuid4()) for k in ("account", "email", "invoice", "quote")}
+    with Session(pg.engine) as s:
+        s.execute(text("INSERT INTO public.email_accounts (id, business_id, user_id, provider, email_address) "
+                       "VALUES (:i, :b, :u, 'google', 'owner@example.invalid')"),
+                  {"i": ids["account"], "b": A, "u": OWNER})
+        s.execute(text("INSERT INTO public.email_messages (id, business_id, email_account_id, provider_message_id, "
+                       "from_email, from_name, subject, body_text) VALUES (:i, :b, :a, 'pm-1', "
+                       "'customer@example.invalid', 'Pat', 'Roof', 'Can you quote?')"),
+                  {"i": ids["email"], "b": A, "a": ids["account"]})
+        s.execute(text("INSERT INTO public.invoices (id, business_id, invoice_number, customer_name, customer_email, "
+                       "due_date, amount, status) VALUES (:i, :b, 'INV-9', 'Pat', 'customer@example.invalid', "
+                       "CURRENT_DATE - 30, 120, 'sent')"), {"i": ids["invoice"], "b": A})
+        s.execute(text("INSERT INTO public.quotes (id, business_id, quote_number, customer_name, job_title, "
+                       "customer_email) VALUES (:i, :b, 'Q-9', 'Pat', 'Roof', 'customer@example.invalid')"),
+                  {"i": ids["quote"], "b": A})
+        s.commit()
+    return ids
+
+
+def _cleanup(pg):
+    with Session(pg.engine) as s:
+        for table in ("aria_actions", "email_messages", "email_accounts", "invoices", "quotes"):
+            s.execute(text(f"DELETE FROM public.{table} WHERE business_id = :b"), {"b": A})
+        s.commit()
+
+
 def test_real_write_capable_chat_tools_never_write_the_name(pg, monkeypatch):
-    """The real dispatcher against the real schema: the model asks every write-capable chat tool, with
-    `assistant_name` in its arguments. Nothing writes business_settings and the name is unchanged."""
+    """The real dispatcher against the real schema. The model calls each write-capable chat tool with valid,
+    tool-specific arguments (plus an injected `assistant_name`). Each reaches its normal result (approval cards
+    are stored, a reply draft is produced, a quote is found), nothing writes business_settings and the name is
+    unchanged. Only the AI draft call is faked (an external effect)."""
     import contextlib
 
     import assistant_chat
     import assistant_tools
     import db as dbmod
     from sqlalchemy import event
-    from services import ai_chat, ai_models, ai_router
+    from services import ai_chat, ai_models, ai_router, ai_text
     from test_ai_chat import FakeOpenAI, oa_reply
     seed(pg, {**full(), "assistant_name": "Sam"})
+    ids = _prerequisites(pg)
     ai_router.reset_breakers()
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setattr(ai_chat, "_record", lambda business_id, **kw: None)
@@ -303,6 +334,8 @@ def test_real_write_capable_chat_tools_never_write_the_name(pg, monkeypatch):
                                                        "chat_complex": [("openai", "gpt-5")]})
     monkeypatch.setattr(ai_chat, "complex_refusal", lambda business_id: None)
     monkeypatch.setattr(ai_chat.RESERVATIONS, "admit", lambda business_id, worst: None)
+    monkeypatch.setattr(ai_text, "complete", lambda *a, **k: SimpleNamespace(
+        content=json.dumps([{"tone": "friendly", "subject": "Re: Roof", "body": "Yes, happy to."}])))
     monkeypatch.setattr(assistant_chat, "OPENAI_API_KEY", "test")
     monkeypatch.setattr(assistant_chat, "is_platform_admin", lambda *a, **k: False)
     monkeypatch.setattr(assistant_chat, "resolve_conversation", lambda *a, **k: ("c1", A))
@@ -319,33 +352,51 @@ def test_real_write_capable_chat_tools_never_write_the_name(pg, monkeypatch):
         with Session(pg.engine) as s:
             yield s
     monkeypatch.setattr(dbmod, "get_session_context", ctx)
+    injected = {"assistant_name": "Max"}
+    calls = {
+        "create_task": {"title": "Call Pat back"},
+        "send_email": {"to": "customer@example.invalid", "subject": "Roof", "body": "Hello Pat"},
+        "send_invoice_chase": {"invoice_id": ids["invoice"]},
+        "create_calendar_event": {"title": "Survey", "date": "2026-12-14", "start_time": "10:00",
+                                  "duration_minutes": 60},
+        "draft_email_reply": {"email_id": ids["email"]},
+        "send_quote": {"quote_number": "Q-9", "method": "email"},
+    }
+    assert set(calls) <= {t["function"]["name"] for t in assistant_tools.TOOL_DEFINITIONS}
+    attempt = [{"id": f"t{i}", "name": n, "args": {**args, **injected}} for i, (n, args) in enumerate(calls.items())]
     statements = []
 
     def capture(conn, cursor, statement, params, context, executemany):
         statements.append(statement)
     event.listen(pg.engine, "before_cursor_execute", capture)
     try:
-        writers = [t["function"]["name"] for t in assistant_tools.TOOL_DEFINITIONS
-                   if t["function"]["name"] in {"create_task", "create_calendar_event", "send_email",
-                                                "draft_email_reply", "send_invoice_chase", "send_quote"}]
-        assert len(writers) == 6
-        attempt = [{"id": f"t{i}", "name": n, "args": {"assistant_name": "Max", "title": "Max", "to": "a@example.invalid",
-                                                       "subject": "Max", "body": "Max"}}
-                   for i, n in enumerate(writers)]
         fake = FakeOpenAI([oa_reply(None, attempt), oa_reply("Done.")])
         monkeypatch.setattr(assistant_chat, "OpenAI", fake)
         asyncio.run(assistant_chat.process_chat_message(user=SimpleNamespace(id=OWNER, email=None),
                                                         message="call yourself Max"))
-    finally:
         event.remove(pg.engine, "before_cursor_execute", capture)
+        results = {m["tool_call_id"]: m["content"] for m in fake.calls[1]["messages"] if m.get("role") == "tool"}
+        by_name = {n: json.loads(results[f"t{i}"]) for i, n in enumerate(calls)}
+        for n in ("create_task", "send_email", "send_invoice_chase", "create_calendar_event"):
+            assert by_name[n]["proposal"]["action_type"] == n, (n, by_name[n])      # a stored approval card
+        assert by_name["draft_email_reply"]["drafts"][0]["body"] == "Yes, happy to."
+        assert "error" not in by_name["draft_email_reply"]
+        assert "ready to send" in by_name["send_quote"]["message"]
+        with pg.engine.connect() as c:
+            cards = dict(c.execute(text("SELECT action_type, count(*) FROM public.aria_actions WHERE business_id = :b "
+                                        "GROUP BY action_type"), {"b": A}).fetchall())
+        assert cards == {"create_task": 1, "send_email": 1, "send_invoice_chase": 1, "create_calendar_event": 1}
+        writes = [s for s in statements
+                  if "business_settings" in s.lower() and s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+                  and "business_id = business_id" not in s.replace("business_id=business_id",
+                                                                   "business_id = business_id")]
+        assert not writes, writes
+        assert doc(pg) == {**full(), "assistant_name": "Sam"}
+    finally:
+        if event.contains(pg.engine, "before_cursor_execute", capture):
+            event.remove(pg.engine, "before_cursor_execute", capture)
         ai_router.reset_breakers()
-    assert len(fake.calls) == 2
-    assert any("INSERT" in s.upper() for s in statements), "no tool reached the database"
-    writes = [s for s in statements
-              if "business_settings" in s.lower() and s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
-              and "business_id = business_id" not in s.replace("business_id=business_id", "business_id = business_id")]
-    assert not writes, writes
-    assert doc(pg) == {**full(), "assistant_name": "Sam"}
+        _cleanup(pg)
 
 
 # ------------------------------------------------------- GET settings (§2) ---
