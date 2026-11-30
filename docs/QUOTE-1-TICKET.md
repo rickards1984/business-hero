@@ -1,6 +1,6 @@
-# QUOTE-1: an estimator that wins work (RED: prices customers act on), v3
+# QUOTE-1: an estimator that wins work (RED: prices customers act on), v3.2
 
-**v2 (28 Nov 2026)** added Mike's decisions (D1–D5) and a contract answering Codex packet review 1. **v3** answers packet review 2 (`audits/QUOTE-1-CODEX-PACKET-REVIEW-{1,2}.md`; mappings in §L). **Where the intent sections and the contract differ, the contract governs.**
+**v2 (28 Nov 2026)** added Mike's decisions (D1–D5) and a contract answering Codex packet review 1. **v3.1 (30 Nov 2026)** added D6 and §M (living prices); **v3.2** answers Codex §M review 1 (`audits/QUOTE-1-CODEX-M-REVIEW-1.md`, mapped in §L). **v3** answers packet review 2 (`audits/QUOTE-1-CODEX-PACKET-REVIEW-{1,2}.md`; mappings in §L). **Where the intent sections and the contract differ, the contract governs.**
 
 **North Star:** P2 and P8 (trust over cleverness: a wrong price costs more than a missing feature), P4 (the owner decides), P5 (what Aria learns is visible and editable), P7 (every call through the router), P9 (one business, sealed).
 
@@ -143,6 +143,15 @@ These are already recorded separately. (The **existing** send, email, WhatsApp, 
 - **When the cap is reached,** the remaining lines are marked "estimated: check" without research, and the quote says so. It never silently stops.
 - The real cost per quote is measured on the eval set and goes into the price catalogue.
 
+### D6. Prices that stay current, and an Aria that checks them (Mike, 30 Nov 2026)
+- **Mike's ask:** "Aria can check, when required, typical costs for quoting, such as price per metre, materials cost adjustments when needed (the user uploading quotes, looking at inflation and so on). Whatever future-proofs this feature and keeps it relevant and not way off. Aria needs to be able to learn and remember … proactive, not a passive learner that's told what to do all the time."
+- **What it means:** every price knows how old it is; an old price is brought forward by an official index, never left stale or silently changed; and Aria raises price problems itself, but a saved figure only changes on a yes (P4). Contract: §M.
+- **What Mike's quotations show** (read locally on 30 Nov 2026; this repo holds only the qualitative findings and, later, §J-compliant category factors; figures stay in the local research notes, §J):
+  - There are 9 distinct documents across November 2025 to October 2026. Most come from one builders' merchant; one is from a steel stockholder.
+  - **The merchant's "list price" isn't a retail price.** Its line discounts vary so widely that a "% off list" figure says nothing about trade versus retail. A factor must compare the **net** price with the same product's public retail price at the time; that comparison is 1a research.
+  - **The account type changes the net price** on the same goods, so a factor is a starting assumption, never a fact about any business.
+  - **Prices move quickly.** Merchant quotations are valid for days, not months. That is why §M keeps a supplier's stated validity separate from how fresh its price is.
+  - Some categories have fewer than §J's minimum of 3 lines, so they get no factor until more quotations are added.
 
 ## Contract (v3)
 
@@ -283,7 +292,7 @@ These are already recorded separately. (The **existing** send, email, WhatsApp, 
 - **055 `trade_pricing`:**
   - `business_rates` (business_id, role, unit, pence, confirmed_by, confirmed_at), **backfilled** from `quote_settings.labour_rates`. Existing records are `{role, daily_rate}` **in pounds** (`QuotesPage.tsx:74`, `quoting_api.py:1231`), so each becomes `(role, 'day', daily_rate × 100)`. A real-format fixture checks it: `{role: "Roofer", daily_rate: 250}` → 25,000 pence → still "£250/day", including in the rollback mirror (review 3, finding 2). The backfill is idempotent, and the runbook gives counts before and after.
   - `suppliers` (business_id, id, name, preferred).
-  - `supplier_prices` (business_id, supplier_id, item_code, description, description_norm, unit, pack_size, pence, quoted_on, upload_id).
+  - `supplier_prices` (business_id, supplier_id, item_code, description, description_norm, unit, pack_size, pence, quoted_on, upload_id), plus §M M9's `as_of`, `price_category`, `valid_until`, `validity_source` and `reviewed_on`.
   - `supplier_matches` (business_id, description_norm, supplier_price_id, confirmed_by).
   - `business_price_factors` (business_id, scope, key, factor).
   - `quote_corrections` (business_id, quote_id, line_key, field, from, to, at).
@@ -456,7 +465,7 @@ Codex is right that §E's figure is an **estimate**. Web search returns pages wh
     - For a PDF with a text layer, the text is extracted locally. Lines matching account-detail patterns (sort code, account number, IBAN, "Account No.") are removed before the call.
     - Images are sent whole, and the upload screen says which provider reads them.
     - `PROCESSORS.md` also records each provider's **own** retention of API inputs (including whole images) and the settings that apply to our account (review 3, finding 4).
-  - **What's kept:** extraction returns, and stores, only item, item code, unit, pack size, price, supplier name and date (schema-enforced on `supplier_uploads.extracted`).
+  - **What's kept:** extraction returns, and stores, only item, item code, unit, pack size, price, supplier name, date, and validity (`valid_until`, `validity_source`, §M M6) (schema-enforced on `supplier_uploads.extracted`).
   - **Before confirmation:** pending lines live only on that row, visible only through that business's API. Nothing reaches `supplier_prices` until the user confirms.
   - **Retention:**
     - Pending uploads are deleted after 7 days.
@@ -469,14 +478,184 @@ Codex is right that §E's figure is an **estimate**. Web search returns pages wh
     - logs carry no line text;
     - customer-facing citations never include supplier account details.
 
-### §K. Delivery: four PRs
+### §M. Living prices: dated, indexed, checked by Aria (D6; v3.2 answers §M review 1)
+**The rules in brief:**
+- An old **cost** is brought forward by an official materials index. It's labelled, and never compounded.
+- A **saved quote is never silently repriced.** If its evidence changes, it has to be checked again before it's sent.
+- Aria raises price problems herself. A figure only changes when an owner says yes to the exact value shown.
+
+**M1. What can be uplifted, and when.** Ages are measured from the evidence's `as_of` date to the check date. There's one table; where it differs from §A's age rules, this table governs uplift and §A still governs comparability.
+
+| Evidence (§B tier) | Used as it is | Uplifted by the index | Not used |
+|---|---|---|---|
+| The user's figure on this line (all tiers 1) | always | **never** | never |
+| A supplier price (material tier 2) | up to 30 days | 31 days to 24 months | over 24 months |
+| A past quote's `cost_basis` (material tier 3) | up to 90 days | 91 days to 12 months (tier 3's own limit) | over 12 months |
+| A library `material_trade`, `hire` or `material_retail` record (tiers 4–5) | up to 12 months | 12 to 48 months (keeping §A's "figure from <year>" after 24) | over 48 months |
+| Labour rates (yours or the library's), subcontract, "other" | as §B | **never**: the index measures materials, not pay or charge-out rates | as §B |
+| Library `contractor_price` and `all_in` ranges, used for the §A comparison | as §A | **never** (the same reason) | as §A |
+
+- **What's multiplied:** the line's **original cost basis, before markup**. `uplifted_cost = round_half_up(original_pence × I(latest) ÷ I(as_of month))`. Then §B's markup is applied once: `unit_cost = uplifted_cost × (1 + markup)`.
+- **Provenance is immutable.** `source_ref` stores `original_pence`, `as_of`, the series, both index months, both index values and the index release id.
+  - Reusing a past line as tier 3 reads its `original_pence` and `as_of`, **never its uplifted figure**, so uplift never compounds.
+- **Stale evidence is kept, not skipped.** An uplifted tier-2 price still beats tier 3 and below.
+  - A tier is skipped only when its evidence is in the "not used" column.
+  - Research (1c) is considered only after every tier in the table has nothing usable.
+- **Labels and warnings:**
+  - An uplifted line reads "£X (Apr 2026 price, +4.1% timber index since): estimate".
+  - It raises the existing "estimated price" **warning** (§D) and counts toward the chat summary's estimates (§F).
+- **The uplift switch:** a business can turn uplift off in Quote settings. Old evidence is then used unchanged, with a "may be out of date" warning.
+- **Series mapping:** each `price_category` maps to at most one DBT series (fixed in 1a and Codex-reviewed). An unmapped category is never uplifted; it gets "may be out of date".
+- **The index must be current.** If the latest approved index month is more than 4 months before the check date, uplift is suspended. Lines show "may be out of date", and the platform admin is alerted (M4).
+
+**M2. The index (data in 1a, refresh in 1e).**
+- **The source:** DBT's monthly *Building materials and components statistics*, specifically the construction material price indices. These are accredited official statistics under the Open Government Licence ([release](https://www.gov.uk/government/statistics/building-materials-and-components-statistics-october-2026)).
+  - DBT advises the indices rest on few quotes and shouldn't be relied on for long-term contracts. The uplift's horizon is bounded (M1), and it's always an estimate.
+  - **There's no labour series.** The ONS earnings proxy in v3.1 is withdrawn: pay isn't charge-out (§A).
+- **The baseline in 1a:** `backend/data/quote_benchmarks/indices.json`, a reviewed file of series id, `price_category`, month, value, release, URL and accessed date.
+- **Which index the engine uses:**
+  - the newest **approved** release in `quote_index_releases` (1e), when it's newer than the file;
+  - otherwise the file.
+
+**M3. Saved quotes and the gate (1b).**
+- **What a check records:** each check stores its **evidence version**, the set of `(release id)` and `(supplier price id, valid_until)` values it used, inside the §D fingerprint.
+- **What `assert_deliverable` re-tests under its row lock, before any side effect:**
+  1. Is the latest approved index release the one the check used, for any uplifted line?
+  2. Has any supplier price the quote relies on passed its known `valid_until`?
+  3. Has any line's evidence crossed an M1 age boundary since the check?
+- **If any has changed, delivery is refused** with 409, "Prices need re-checking". The quote's stored lines are **not changed**.
+- **The owner reopens the quote, and the engine re-checks it.** It shows the new figures as **suggested changes**, line by line.
+  - The owner accepts or keeps each one. Either way it's a save, so the quote gets a new revision.
+  - Warnings come up again on that revision, unacknowledged.
+- **A sent or accepted quote is never re-checked or repriced.** It's history.
+- **Tests:**
+  - a new index release arriving between acknowledgement and send, on each §D delivery path (no side effect);
+  - a supplier expiry racing a send (PostgreSQL);
+  - an approved historical revision of an index month;
+  - a suggested change kept versus accepted;
+  - a sent quote untouched.
+
+**M4. Keeping the index current (1e).**
+- **The scheduler job:**
+  - It runs in a worker thread (`asyncio.to_thread`), never on the event loop (`briefing_scheduler.py:207`).
+  - A PostgreSQL advisory lock stops two runs overlapping.
+  - It checks daily from the 1st to the 20th of each month until that month's release is stored; a restart simply resumes.
+- **Fetching:**
+  - HTTPS only. Hosts are limited to `www.gov.uk` and `assets.publishing.service.gov.uk`, including on redirects, with at most 3 redirects.
+  - Timeouts: 10 s to connect, 30 s to read. Downloads are capped at 10 MB.
+  - The spreadsheet is parsed read-only, with limits on sheets, rows and cells (the format is fixed in 1a).
+  - No business data is ever sent.
+- **Storage:** `quote_index_releases` (057) holds the release month, its values, a checksum, the fetch time and a status:
+  - `candidate`: stored, not yet in use;
+  - `approved`: in use;
+  - `held`: waiting for an admin.
+- **Promotion is atomic, in one transaction.**
+  - A release is approved automatically only when all three hold:
+    1. every mapped series is present;
+    2. no series moves more than 10% on the month;
+    3. no earlier month is revised by more than 2%.
+  - Otherwise it's `held` until a platform admin approves or rejects it (`require_platform_admin`, an idempotent action).
+- **Staleness:** a failed fetch keeps the last approved release. M1's 4-month rule caps how long it can stay in use.
+- **Tests:**
+  - a restart in the middle of a month;
+  - a timeout;
+  - oversized or malformed input;
+  - a release with series missing;
+  - an off-list redirect;
+  - two runs at once;
+  - two approvals at once.
+
+**M5. Price history, and the business's own trend (1e).**
+- **Storage:** `price_observations` (057).
+  - Fields: business_id, id, supplier_id, `item_key` (the §B match key: item code, else a confirmed match, else normalised description), unit, pack_size, `pence` (cost per unit, ex-VAT, normalised by §B's pack rule), `observed_on`, `valid_until` (null if unknown), `source_kind` (upload, csv, manual or quote_line), source_id, `deleted_at` and created_by.
+  - A confirmed supplier price adds an observation and updates the current `supplier_prices` row, in the same transaction.
+  - **The current price** is the newest observation that isn't deleted for `(business, supplier, item_key, unit, pack_size)`, ties broken by created_at.
+  - **Backfill:** one observation per existing `supplier_prices` row.
+  - **Rollback:** `supplier_prices` stays authoritative for pricing, so dropping the table loses only the history.
+- **The own trend is information, never a price.** v3.1's "own trend replaces the index" is withdrawn.
+  - The engine always prices from the current observation (M1).
+  - When the **same key** has 2 or more observations at least 30 days apart within 24 months, Aria can say "your price for this went from £X to £Y (+Z%) over N months". The figures come straight from the rows: no forecast, no extrapolation.
+  - Observations from different suppliers, keys, units or pack sizes are **never** combined.
+- **Visible and editable (P5):** Quote settings lists each item's history. The owner can correct or delete an observation; deleting recomputes the current price.
+- **Tests:**
+  - different packs, suppliers and units are never combined;
+  - a correction or deletion changes the current price and the trend statement;
+  - 1 observation versus 2;
+  - the backfill and its counts;
+  - another business's observations are never read (PostgreSQL).
+
+**M6. Supplier validity (1b, 1d).**
+- **Storage:** `supplier_prices` and the observations gain `valid_until` (date or null) and `validity_source` (`stated` or `unknown`).
+  - §J's extraction allowlist gains these two fields, and the CSV import gains an optional column.
+  - A manual entry may set them.
+- **Validity isn't freshness.** A price can be recent but past its validity, or old but with no validity known.
+- **Aria's "your supplier's prices expired" nudge fires only when `valid_until` is known.** Unknown validity never produces an expiry claim.
+- **Tests:**
+  - a quotation that's recent but expired;
+  - unknown validity;
+  - supplier validity ending before or after the customer quote's.
+
+**M7. Proactive Aria, with the owner deciding (1e).**
+- **Nudges are stored rows** in `aria_nudges` (057): business_id, id, topic, subject key, an `evidence` snapshot of row ids and values, `evidence_rev`, state (`open`, `done` or `dismissed`), created_at and acted_by.
+  - The text is rendered from that evidence, never written by a model.
+  - **Limits:** one open nudge per topic per subject; one new nudge per topic per business per 7 days.
+  - **Muting:** "Don't remind me" stores a mute in `aria_nudge_mutes` (business_id, topic, until), for 90 days by default. It's listed and removable in Quote settings.
+- **Topics:**
+  - an old price uplifted on a draft;
+  - a supplier price past its known validity (M6);
+  - a usual rate not reviewed for 12 months;
+  - the largest index moves in the business's categories;
+  - the own-trend statement (M5);
+  - a range statement, only under §I's rules unchanged (at least 3 comparable accepted quotes after filtering, true counts).
+- **Where they appear:**
+  - on a draft quote (1e, with no other dependency);
+  - in the morning brief and the messenger, when those exist.
+- **Actions are owner-only** (`_is_active_owner`) and idempotent per `(nudge id, action)`:
+  - **Update** shows the exact proposed value and saves exactly that value, only if `evidence_rev` still matches. Otherwise it answers "this has changed", with nothing saved.
+  - **Keep** records `reviewed_on` on the rate or price. It never creates an observation and never makes a price "fresh" for M1; it only quiets the nudge for 90 days.
+  - **Upload a quote** opens §J's upload.
+- **Aria's read tools** are tenant-scoped and read-only:
+  - `get_price_history` (M5);
+  - `get_price_nudges` (open nudges and mutes);
+  - `get_index_status` (the release in use, its month, and whether it's suspended).
+  
+  Every statement she makes about prices must come from these tools or the §B evidence.
+- **Tests:**
+  - staff can't act on a nudge (403);
+  - a stale nudge after the evidence changed;
+  - a duplicate action;
+  - the rate limit and mutes;
+  - another business's nudges are never visible (PostgreSQL);
+  - nudge text equals what's rendered from the stored evidence;
+  - "keep" doesn't freshen the price.
+
+**M8. When Aria researches (1c).**
+- **Only material and equipment lines** are researched, and only when no M1 tier has usable evidence.
+- Labour, subcontract and "other" lines are never researched. They follow §B, ending in `price_missing`.
+- **A re-check (M3) uses the quote's existing `draft_id`** and its reservation ledger, so the research cap covers the quote's whole life.
+- §E.1's approval still applies.
+- **Tests:**
+  - the cap is reached across a re-check;
+  - uplift is switched off and the evidence is old (research isn't triggered for evidence still in a "used" or "uplifted" column);
+  - labour is never researched.
+
+**M9. Storage summary.**
+- **1b, migration 055:** `as_of`, `price_category`, `valid_until`, `validity_source` and `reviewed_on`, added to `business_rates` and `supplier_prices` where applicable. The uplift switch is part of `quote_settings`.
+- **1e, migration 057 (RED):** `quote_index_releases` (platform-level), `price_observations`, `aria_nudges` and `aria_nudge_mutes`.
+  - Access follows §C: REVOKE ALL, RLS with no client policies.
+  - Composite keys go to `(business_id, id)`.
+  - A runbook covers the backfill counts, rollback and the staging rehearsal.
+  - Grant and RLS checks run with `scripts/rls-local.sh`.
+
+### §K. Delivery: five PRs
 
 | PR | What | Risk | Builder → reviewer | Branch | Budget | Depends on |
 |---|---|---|---|---|---|---|
 | **1a** | The library (§A), postcode→ITL1 table, factors (§J), loader and schema tests, records comparable to the roof fixture | RED | Claude → **Codex** reviews every source and figure | `ticket/QUOTE-1a-library` | M | Mike's quotations in the folder |
-| **1b** | Migrations 054–056 with runbooks; the engine (§B, §F) wired into **both** entry points; errors, warnings and the gate (§D); the cap (§E) on any research call; CSV supplier-price import; Aria's tools for data that 1b adds: `get_quote_checks`, `get_business_rates`, `get_supplier_prices` | RED | Codex → **Claude**; tests first, reviewed before code | `ticket/QUOTE-1b-engine` | L | 1a merged; 054–056 applied |
+| **1b** | Migrations 054–056 with runbooks; the engine (§B, §F) wired into **both** entry points; errors, warnings and the gate (§D); the cap (§E) on any research call; uplift, evidence versions and supplier validity (§M M1, M3, M6); CSV supplier-price import; Aria's tools for data that 1b adds: `get_quote_checks`, `get_business_rates`, `get_supplier_prices` | RED | Codex → **Claude**; tests first, reviewed before code | `ticket/QUOTE-1b-engine` | L | 1a merged; 054–056 applied |
 | **1c** | The router move, images and search (§G); learning (§I); the eval set | RED | Codex → **Claude**; tests first | `ticket/QUOTE-1c-models` | L | 1b |
 | **1d** | Trade profile and questions (§H), with `get_trade_profile`; supplier and subcontractor uploads (§J); `docs/PROCESSORS.md` | RED (privacy) | Codex → **Claude**; tests first | `ticket/QUOTE-1d-profile` | M | **1c** (images); Mike confirms PROCESSORS.md |
+| **1e** | Living prices (§M): migration 057, the monthly index refresh with admin hold (M4), price history and own-trend statements (M5), nudges and their actions and tools (M7) | RED (prices, migration) | Codex → **Claude**; tests first | `ticket/QUOTE-1e-living-prices` | M | 1d; 057 applied; the morning brief and messenger only for those surfaces |
 
 - **Every step can ship on its own.**
   - After 1b, both entry points are fully checked and gated. They use business rates, supplier prices typed in or imported by CSV, the library, and the postcode region or the UK-wide figures.
@@ -533,3 +712,18 @@ Codex is right that §E's figure is an **estimate**. Web search returns pages wh
 | 9 Upload processors | §J: `docs/PROCESSORS.md` confirmed by Mike, a chain restricted to it, redaction, minimised storage, retention, payload tests |
 | 10 Unsupported learning claims | §I: minimum counted after filtering; a conditional, truthful loss statement; `requested_by` verified |
 | 11 Dependencies and reviewers | §K: 1d depends on 1c; Aria's tools ship with their data; reviewers corrected in the DoD |
+
+**§M review 1** (`audits/QUOTE-1-CODEX-M-REVIEW-1.md`):
+
+| Finding | Answer |
+|---|---|
+| 1 D6 discloses commercial details | D6 keeps only qualitative findings; the figures stay in local notes. Branch history rewritten so the pushed figures are gone from it |
+| 2 Uplift vs selling price and precedence | M1: the original cost basis is uplifted before markup; labour, subcontract and "other" never; the user's figure never; immutable provenance, so no compounding; stale evidence kept ahead of research |
+| 3 Index changes vs acknowledgement | M3: evidence version in the fingerprint; the gate re-tests release, validity and age boundaries under its lock; re-check means a new revision; no silent repricing |
+| 4 Own trend undefined | M5: the trend is information only, from exact same-key observations, no forecast; history visible and editable |
+| 5 Ages and the labour proxy | M1: one table; benchmark ranges and labour never uplifted; ONS earnings withdrawn |
+| 6 Migration and RED | M9: fields in 055 (1b), 057 tables defined, 1e is RED, with runbook, rehearsal and RLS tests |
+| 7 Supplier validity | M6: `valid_until` and `validity_source`, in extraction and CSV; validity separate from freshness |
+| 8 Refresh design | M4: DBT only, worker thread, advisory lock, origin and redirect limits, size and parser bounds, candidate/approved/held with atomic promotion, staleness cap |
+| 9 Nudge actions and memory | M7: stored evidence, owner-only idempotent actions on the shown value and evidence revision, "keep" never freshens, mutes visible, read tools |
+| 10 Research trigger | M8: material and equipment only, after every tier, sharing the draft's ledger across re-checks |
