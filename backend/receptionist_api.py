@@ -3,7 +3,7 @@ AI Receptionist — Backend API
 Handles config, knowledge base, voice options, call history, stats, and admin operations.
 """
 
-from services import ai_models  # AI-1: every AI call names a task
+from services import ai_router  # AI-1: every AI call names a task
 import logging
 import os
 from datetime import datetime, timedelta, timezone
@@ -626,11 +626,10 @@ async def preview_voice(
     voice_id: str,
     business: Business = Depends(get_current_user_business),
 ):
-    """Generate a voice preview audio clip using OpenAI TTS. Auth required —
+    """Generate a WAV preview through the routed Realtime speech adapter. Auth required —
     this endpoint spends OpenAI credit and was previously open to anyone."""
     assert_feature_access(business, "receptionist")
     import io
-    import openai as _openai
     from fastapi.responses import StreamingResponse
 
     valid_voices = [v["id"] for v in AVAILABLE_VOICES]
@@ -640,9 +639,9 @@ async def preview_voice(
     if voice_id in _voice_preview_cache:
         return StreamingResponse(
             io.BytesIO(_voice_preview_cache[voice_id]),
-            media_type="audio/mpeg",
+            media_type="audio/wav",
             headers={
-                "Content-Disposition": f"inline; filename=preview-{voice_id}.mp3",
+                "Content-Disposition": f"inline; filename=preview-{voice_id}.wav",
                 "Cache-Control": "public, max-age=86400",
             },
         )
@@ -652,49 +651,20 @@ async def preview_voice(
     )
 
     # PROFIT-1: a voice preview is non-essential (live calls are what's
-    # essential): paused at the kill switch. Its cost is recorded by the hook.
+    # essential): paused at the kill switch. The Realtime adapter records each attempt.
     from services import profit_guard
     if not profit_guard.permits("voice_preview"):
         raise HTTPException(status_code=503, detail="Voice previews are paused for now. Live calls are unaffected.")
     try:
-        client = _openai.OpenAI(api_key=os.getenv("OPENAI_API_KEY", ""), timeout=30.0, max_retries=1)
-        _chosen = ai_models.openai_models("voice_preview")   # AI-1: best first, then fallbacks
-        _preview_models = (_chosen + [_chosen[-1]] * 3)[:3]
-        try:
-            response = client.audio.speech.create(
-                model=_preview_models[0],
-                voice=voice_id,
-                input=preview_text,
-                response_format="mp3",
-                speed=1.0,
-            )
-        except Exception as _e1:
-            _logger.warning("[Voice Preview] gpt-4o-mini-tts failed for %s, trying tts-1-hd: %s", voice_id, _e1)
-            try:
-                response = client.audio.speech.create(
-                    model=_preview_models[1],
-                    voice=voice_id,
-                    input=preview_text,
-                    response_format="mp3",
-                    speed=1.0,
-                )
-            except Exception as _e2:
-                _logger.warning("[Voice Preview] tts-1-hd failed for %s, trying tts-1: %s", voice_id, _e2)
-                response = client.audio.speech.create(
-                    model=_preview_models[2],
-                    voice=voice_id,
-                    input=preview_text,
-                    response_format="mp3",
-                    speed=1.0,
-                )
-        audio_bytes = response.content
+        audio_bytes = await ai_router.speech("voice_preview", preview_text, voice=voice_id,
+                                             business_id=business.id)
         _voice_preview_cache[voice_id] = audio_bytes
 
         return StreamingResponse(
             io.BytesIO(audio_bytes),
-            media_type="audio/mpeg",
+            media_type="audio/wav",
             headers={
-                "Content-Disposition": f"inline; filename=preview-{voice_id}.mp3",
+                "Content-Disposition": f"inline; filename=preview-{voice_id}.wav",
                 "Cache-Control": "public, max-age=86400",
             },
         )
@@ -744,7 +714,6 @@ async def preview_voice_preset(
     """
     assert_feature_access(business, "receptionist")
     import io
-    import openai as _openai
     from fastapi.responses import StreamingResponse
 
     preset = get_preset_by_id(body.voice_preset_id)
@@ -754,6 +723,7 @@ async def preview_voice_preset(
             detail=f"Unknown voice preset: {body.voice_preset_id}",
         )
 
+    preset = resolve_preset(body.voice_preset_id)
     base_voice = preset.get("base_voice", DEFAULT_FALLBACK_VOICE)
     accent_name = preset.get("accent", "british_standard")
     sample_text = (body.sample_text or "").strip() or (
@@ -768,9 +738,9 @@ async def preview_voice_preset(
     if cached is not None:
         return StreamingResponse(
             io.BytesIO(cached),
-            media_type="audio/mpeg",
+            media_type="audio/wav",
             headers={
-                "Content-Disposition": f"inline; filename=preview-{body.voice_preset_id}.mp3",
+                "Content-Disposition": f"inline; filename=preview-{body.voice_preset_id}.wav",
                 "Cache-Control": "public, max-age=86400",
             },
         )
@@ -778,60 +748,20 @@ async def preview_voice_preset(
     accent_instructions = get_accent_instructions(accent_name)
 
     # PROFIT-1: a voice preview is non-essential (live calls are what's
-    # essential): paused at the kill switch. Its cost is recorded by the hook.
+    # essential): paused at the kill switch. The Realtime adapter records each attempt.
     from services import profit_guard
     if not profit_guard.permits("voice_preview"):
         raise HTTPException(status_code=503, detail="Voice previews are paused for now. Live calls are unaffected.")
     try:
-        client = _openai.OpenAI(api_key=os.getenv("OPENAI_API_KEY", ""), timeout=30.0, max_retries=1)
-        _chosen = ai_models.openai_models("voice_preview")   # AI-1: best first, then fallbacks
-        _preview_models = (_chosen + [_chosen[-1]] * 3)[:3]
-        # `gpt-4o-mini-tts` accepts an `instructions` parameter that steers
-        # delivery — accent, tone, pace — without changing the text. This is
-        # the same accent block we feed the Realtime API for live calls.
-        common_kwargs: Dict[str, Any] = {
-            "voice": base_voice,
-            "input": sample_text,
-            "response_format": "mp3",
-            "speed": 1.0,
-        }
-        try:
-            response = client.audio.speech.create(
-                model=_preview_models[0],
-                instructions=accent_instructions or None,
-                **common_kwargs,
-            )
-        except Exception as _e1:
-            _logger.warning(
-                "[Voice Preview] gpt-4o-mini-tts failed for preset=%s (voice=%s, accent=%s): %s — falling back to tts-1-hd",
-                body.voice_preset_id, base_voice, accent_name, _e1,
-            )
-            try:
-                # tts-1-hd doesn't support `instructions`; we lose accent
-                # steering on the preview but the call itself will still
-                # use accent instructions via the Realtime API.
-                response = client.audio.speech.create(
-                    model=_preview_models[1],
-                    **common_kwargs,
-                )
-            except Exception as _e2:
-                _logger.warning(
-                    "[Voice Preview] tts-1-hd failed for preset=%s: %s — falling back to tts-1",
-                    body.voice_preset_id, _e2,
-                )
-                response = client.audio.speech.create(
-                    model=_preview_models[2],
-                    **common_kwargs,
-                )
-
-        audio_bytes = response.content
+        audio_bytes = await ai_router.speech("voice_preview", sample_text, voice=base_voice,
+                                             instructions=accent_instructions or "", business_id=business.id)
         _preview_cache_put(cache_key, audio_bytes)
 
         return StreamingResponse(
             io.BytesIO(audio_bytes),
-            media_type="audio/mpeg",
+            media_type="audio/wav",
             headers={
-                "Content-Disposition": f"inline; filename=preview-{body.voice_preset_id}.mp3",
+                "Content-Disposition": f"inline; filename=preview-{body.voice_preset_id}.wav",
                 "Cache-Control": "public, max-age=86400",
             },
         )

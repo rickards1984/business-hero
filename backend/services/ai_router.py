@@ -414,3 +414,31 @@ class _AllFailedWithCost(AllProvidersFailed):
     def __init__(self, calls):
         super().__init__("Every AI provider failed this search")
         self.calls = calls
+
+
+async def speech(task: str, text: str, *, voice: str, instructions: str = '', business_id=None) -> bytes:
+    """VOICE-MIG: route short speech through the switchboard and metered adapter.
+
+    Preview retries once on a fresh session with the same supported model and
+    voice. No fallback to the retired Speech API, and no preview voice mapping.
+    """
+    import asyncio
+    from services import ai_models, speech as adapter
+    if task not in ('speak', 'voice_preview'):
+        raise ValueError('Not a speech task')
+    models = await asyncio.to_thread(ai_models.openai_models, task)
+    if task == 'speak':
+        voice = adapter.mapped_voice(voice)
+    attempts = models * (2 if task == 'voice_preview' else 1)
+    for index, model in enumerate(attempts):
+        ai_costs.require_speech_priced(model)
+        try:
+            return await adapter.synthesize(model, text, voice=voice, instructions=instructions,
+                                            business_id=business_id)
+        except ai_costs.Unpriced:
+            raise
+        except Exception as exc:
+            logger.warning('[AI] %s: speech attempt on %s failed (%s)', task, model, type(exc).__name__)
+            if index == len(attempts) - 1:
+                raise
+    raise AllProvidersFailed('No usable speech model')

@@ -1,0 +1,205 @@
+{
+  "type": "session.update",
+  "session": {
+    "type": "realtime",
+    "model": "gpt-realtime-2",
+    "output_modalities": [
+      "audio"
+    ],
+    "instructions": "Test instructions",
+    "audio": {
+      "input": {
+        "format": {
+          "type": "audio/pcmu"
+        },
+        "transcription": {
+          "model": "gpt-transcribe"
+        },
+        "turn_detection": {
+          "type": "server_vad",
+          "threshold": 0.5,
+          "prefix_padding_ms": 300,
+          "silence_duration_ms": 500
+        }
+      },
+      "output": {
+        "format": {
+          "type": "audio/pcmu"
+        },
+        "voice": "nova"
+      }
+    },
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "type": "function",
+        "name": "take_message",
+        "description": "Record a message from the caller including their name, phone number, and the reason for their call. Use this when the caller wants to leave a message or when you need to take their details for a callback.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "caller_name": {
+              "type": "string",
+              "description": "The caller's name"
+            },
+            "callback_number": {
+              "type": "string",
+              "description": "Phone number to call back on"
+            },
+            "message": {
+              "type": "string",
+              "description": "The message or reason for calling"
+            },
+            "urgency": {
+              "type": "string",
+              "enum": [
+                "low",
+                "normal",
+                "high"
+              ],
+              "description": "How urgent the message is"
+            }
+          },
+          "required": [
+            "message"
+          ]
+        }
+      },
+      {
+        "type": "function",
+        "name": "transfer_call",
+        "description": "Transfer the caller to a human team member. Use when the caller explicitly asks to speak to a real person, manager, or when the query is beyond your knowledge.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "type": "string",
+              "description": "Why the call is being transferred"
+            }
+          },
+          "required": [
+            "reason"
+          ]
+        }
+      },
+      {
+        "type": "function",
+        "name": "create_task",
+        "description": "Create a follow-up task for the business team. Use when something needs action after the call ends \u2014 e.g., send information, schedule callback, follow up on a request.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "string",
+              "description": "Brief task title"
+            },
+            "description": {
+              "type": "string",
+              "description": "Detailed description of what needs doing"
+            },
+            "priority": {
+              "type": "string",
+              "enum": [
+                "low",
+                "medium",
+                "high"
+              ],
+              "description": "Task priority"
+            },
+            "category": {
+              "type": "string",
+              "enum": [
+                "Phone Call",
+                "Email Follow-up",
+                "Lead to Contact",
+                "Meeting to Book",
+                "General"
+              ],
+              "description": "Task category"
+            }
+          },
+          "required": [
+            "title"
+          ]
+        }
+      },
+      {
+        "type": "function",
+        "name": "end_call",
+        "description": "End the phone call politely. Use this after the caller says goodbye, confirms they have no more questions, or asks to hang up.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "summary": {
+              "type": "string",
+              "description": "Brief summary of the call"
+            }
+          },
+          "required": [
+            "summary"
+          ]
+        }
+      },
+      {
+        "type": "function",
+        "name": "check_availability",
+        "description": "Check available appointment slots on a specific date. Use this when a caller asks to book an appointment or wants to know when you're available.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "date": {
+              "type": "string",
+              "description": "The date to check availability for in YYYY-MM-DD format"
+            },
+            "appointment_type": {
+              "type": "string",
+              "description": "Type of appointment requested (e.g., Consultation, Quick Call)"
+            }
+          },
+          "required": [
+            "date"
+          ]
+        }
+      },
+      {
+        "type": "function",
+        "name": "book_appointment",
+        "description": "Book an appointment on the calendar. Only use after confirming the date, time, and caller's details.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "date": {
+              "type": "string",
+              "description": "Appointment date in YYYY-MM-DD format"
+            },
+            "time": {
+              "type": "string",
+              "description": "Appointment start time in HH:MM format (24h)"
+            },
+            "caller_name": {
+              "type": "string",
+              "description": "Name of the person booking"
+            },
+            "caller_email": {
+              "type": "string",
+              "description": "Email address for calendar invite (optional)"
+            },
+            "appointment_type": {
+              "type": "string",
+              "description": "Type of appointment"
+            },
+            "notes": {
+              "type": "string",
+              "description": "Any additional notes about the appointment"
+            }
+          },
+          "required": [
+            "date",
+            "time",
+            "caller_name"
+          ]
+        }
+      }
+    ]
+  }
+}
