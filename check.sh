@@ -67,6 +67,17 @@ else
     bad "tsc --noEmit"
   fi
 
+  # MSG-2a: Vitest, when the frontend has a test script.
+  if (cd "$FE" && [ -f package.json ] && grep -q '"test": "vitest' package.json); then
+    if (cd "$FE" && npm run --silent test) 2>&1 | tail -25 | sed 's/^/        /'; then
+      ok "vitest"
+    else
+      bad "vitest"
+    fi
+  else
+    skip "vitest" "no vitest test script in package.json"
+  fi
+
   if (cd "$FE" && [ -f package.json ] && grep -q '"lint"' package.json); then
     if (cd "$FE" && npm run --silent lint) 2>&1 | sed 's/^/        /'; then
       ok "eslint"
