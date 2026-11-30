@@ -22,6 +22,7 @@ vi.mock('@/lib/supabase', () => ({
 }));
 
 import { AssistantNameField } from '@/components/AssistantNameField';
+import AriaAutomationsSettings from '@/pages/AriaAutomationsSettings';
 import { DEFAULT_ASSISTANT_NAME, useAssistantName } from '@/hooks/useAssistantName';
 
 type Pending = { url: string; method: string; body: any; resolve: (r: Response) => void };
@@ -156,6 +157,22 @@ describe('AssistantNameField', () => {
     expect(JSON.parse(puts[0][1].body)).toEqual({ name: 'Max' });
   });
 
+  it('fetches the settings again after a save (not only the PUT response)', async () => {
+    installFetch('manual');
+    renderWith(<Page />);
+    await waitFor(() => expect(pending.length).toBe(1));                     // the first GET
+    await act(async () => { pending.shift()!.resolve(new Response()); });
+    fireEvent.change(screen.getByLabelText(/assistant's name/i), { target: { value: 'Max' } });
+    fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+    await waitFor(() => expect(pending.some((r) => r.method === 'PUT')).toBe(true));
+    const put = pending.splice(pending.findIndex((r) => r.method === 'PUT'), 1)[0];
+    await act(async () => { put.resolve(new Response()); });
+    await waitFor(() => expect(pending.some((r) => r.method === 'GET' && r.url.endsWith('/v1/business/settings')))
+      .toBe(true));                                                         // a refetch was issued
+    await act(async () => { pending.splice(0).forEach((r) => r.resolve(new Response())); });
+    await waitFor(() => expect(screen.getByTestId('name').textContent).toBe('Max'));
+  });
+
   it("shows the server's reason when a name is refused, and nothing changes", async () => {
     installFetch('auto');
     server.names['user-a'] = 'Max';
@@ -187,6 +204,16 @@ describe('AssistantNameField', () => {
     first.unmount();
     renderWith(<Name />);                                                   // new client = page reload
     await waitFor(() => expect(screen.getByTestId('name').textContent).toBe('Max'));
+  });
+
+  it('is mounted on the real /settings/aria page and works there', async () => {
+    installFetch('auto');
+    renderWith(<><Name /><AriaAutomationsSettings /></>);
+    const field = await screen.findByLabelText(/assistant's name/i);
+    fireEvent.change(field, { target: { value: 'Max' } });
+    fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+    await waitFor(() => expect(screen.getByTestId('name').textContent).toBe('Max'));
+    expect(screen.getByRole('button', { name: 'Reset to Aria' })).toBeTruthy();
   });
 
   it('tells the owner where the new name does not reach yet (2b)', () => {

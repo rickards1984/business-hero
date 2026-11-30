@@ -67,15 +67,14 @@ else
     bad "tsc --noEmit"
   fi
 
-  # MSG-2a: Vitest, when the frontend has a test script.
-  if (cd "$FE" && [ -f package.json ] && grep -q '"test": "vitest' package.json); then
-    if (cd "$FE" && npm run --silent test) 2>&1 | tail -25 | sed 's/^/        /'; then
-      ok "vitest"
-    else
-      bad "vitest"
-    fi
+  # MSG-2a: Vitest is mandatory (fail closed). It runs through the installed binary, never depending on how
+  # package.json is formatted; a missing binary or zero test files is a failure, not a skip.
+  if [ ! -x "$FE/node_modules/.bin/vitest" ]; then
+    bad "vitest is not installed — run: (cd $FE && npm install)"
+  elif (cd "$FE" && npx --no-install vitest run --passWithNoTests=false) 2>&1 | tail -25 | sed 's/^/        /'; then
+    ok "vitest"
   else
-    skip "vitest" "no vitest test script in package.json"
+    bad "vitest"
   fi
 
   if (cd "$FE" && [ -f package.json ] && grep -q '"lint"' package.json); then

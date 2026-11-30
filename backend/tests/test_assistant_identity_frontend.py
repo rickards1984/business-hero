@@ -115,11 +115,14 @@ def test_scanner_flags_visible_text_and_skips_comments_imports_and_identifiers()
 
 
 def test_scanner_allows_only_the_exact_listed_line():
-    allowed = [{"file": "pages/AriaAutomationsSettings.tsx", "line": "Reset to Aria", "reason": "r"}]
+    allowed = [{"file": "components/AssistantNameField.tsx", "line": "Reset to Aria", "reason": "r"}]
     src = "\n".join(["Reset to Aria", "Reset to Aria — or ask Aria", "<b>Reset to Aria</b>"])
-    found = offenders({"pages/AriaAutomationsSettings.tsx": src}, allowed)
+    found = offenders({"components/AssistantNameField.tsx": src}, allowed)
     assert [f.split(":")[1] for f in found] == ["2", "3"]
-    assert offenders({"pages/Other.tsx": "Reset to Aria"}, allowed)          # same text, other file: flagged
+    assert offenders({"pages/AriaAutomationsSettings.tsx": "Reset to Aria"}, allowed)   # same text, other file
+    real = [e for e in ALLOWED if e["line"] == "Reset to Aria"]
+    assert real == [{"file": "components/AssistantNameField.tsx", "line": "Reset to Aria",
+                     "reason": "the reset button's copy (§10)"}]
 
 
 def test_scanner_flags_business_text_on_an_admin_page_that_is_not_listed():

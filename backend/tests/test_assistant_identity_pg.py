@@ -34,6 +34,19 @@ from sqlmodel import Session  # noqa: E402
 A = str(uuid.uuid4())
 OWNER, STAFF = str(uuid.uuid4()), str(uuid.uuid4())
 CHASE_ON = {"automations": {"invoice_chasing": {"enabled": True}}}
+# One distinct value for every protected category in main.preserve_automations, plus an unprotected key.
+PROTECTED = {"automations": {"invoice_chasing": {"enabled": True}}, "outreach_setup": {"notice": "v3"},
+             "outreach_audiences": ["trades"], "xero_cursor": "c-17", "accounting_duplicates": {"d1": "keep"},
+             "whatsapp_briefings": {"claimed": "2026-11-30"}, "aria_memory": {"entries": [{"about": "PGR"}]}}
+UNPROTECTED = {"theme": "dark"}
+
+
+def full():
+    return json.loads(json.dumps({**PROTECTED, **UNPROTECTED}))
+
+
+def without(d, *keys):
+    return {k: v for k, v in d.items() if k not in keys}
 
 
 @pytest.fixture
@@ -43,7 +56,8 @@ def pg():
         for u, m in ((OWNER, "msg2-owner@example.invalid"), (STAFF, "msg2-staff@example.invalid")):
             s.execute(text("INSERT INTO auth.users (id, email, aud, role) VALUES (:u, :m, 'authenticated', "
                            "'authenticated')"), {"u": u, "m": m})
-        s.execute(text("INSERT INTO public.businesses (id, name, api_key) VALUES (:b, 'MSG-2', :k)"),
+        s.execute(text("INSERT INTO public.businesses (id, name, api_key, is_active, plan_tier, subscription_status) "
+                       "VALUES (:b, 'MSG-2', :k, true, 'pro', 'active')"),
                   {"b": A, "k": f"msg2-{uuid.uuid4()}"})
         for u, role in ((OWNER, "owner"), (STAFF, "staff")):
             s.execute(text("INSERT INTO public.business_members (business_id, user_id, role, is_active) "
@@ -193,40 +207,51 @@ def test_a_rename_creates_the_row_when_there_is_none(pg):
     assert rows(pg) == 1 and doc(pg) == {"assistant_name": "Max"}
 
 
+def test_rename_and_reset_keep_every_other_key_exactly(pg):
+    seed(pg, full())
+    rename(pg, "Max")
+    assert doc(pg) == {**full(), "assistant_name": "Max"}
+    rename(pg, None)
+    assert doc(pg) == full()
+
+
 def test_staff_cannot_set_or_reset_and_nothing_changes(pg):
     from services import assistant_identity
-    seed(pg, {"assistant_name": "Max", **CHASE_ON})
+    seed(pg, {**full(), "assistant_name": "Max"})
     for name in ("Sam", None):
         with pytest.raises(assistant_identity.NotOwner):
             rename(pg, name, user=STAFF)
-    assert doc(pg) == {"assistant_name": "Max", **CHASE_ON}
+    assert doc(pg) == {**full(), "assistant_name": "Max"}
 
 
 def test_a_rename_waits_for_a_permission_switch_off_and_keeps_it(pg):
-    seed(pg, json.loads(json.dumps(CHASE_ON)))
+    seed(pg, full())
     blocker = Blocker(pg, revoke)
     w = start(pg, rename, "Max")
     assert wait_for_waiters(pg, 1), "the rename did not wait on the row lock"
     assert not w["done"].is_set()
     blocker.commit()
     finish(w)
-    d = doc(pg)
-    assert d["assistant_name"] == "Max" and d["automations"]["invoice_chasing"]["enabled"] is False
+    expected = full()
+    expected["automations"]["invoice_chasing"]["enabled"] = False
+    assert doc(pg) == {**expected, "assistant_name": "Max"}
 
 
 def test_a_stale_generic_save_waits_for_a_rename_and_neither_reverts_nor_removes_it(pg):
-    seed(pg, json.loads(json.dumps(CHASE_ON)))
+    seed(pg, full())
     blocker = Blocker(pg, committed_rename)
-    stale = {"assistant_name": "Aria", "automations": {"invoice_chasing": {"enabled": True}}, "x": 1}
+    stale = {**json.loads(json.dumps(PROTECTED)), "assistant_name": "Aria", "xero_cursor": "stale",
+             "aria_memory": {"entries": []}, "x": 1}                     # an old client document, every key stale
     w = start(pg, generic_save, stale)
     assert wait_for_waiters(pg, 1), "the generic save did not wait on the row lock"
     blocker.commit()
     finish(w)
-    assert doc(pg) == {"assistant_name": "Max", **CHASE_ON, "x": 1}
+    # Protected keys and the name are kept; the unprotected document is the client's (theme removed, x added).
+    assert doc(pg) == {**PROTECTED, "assistant_name": "Max", "x": 1}
 
 
 def test_a_permission_switch_off_waits_for_a_rename_and_keeps_it(pg):
-    seed(pg, json.loads(json.dumps(CHASE_ON)))
+    seed(pg, full())
     blocker = Blocker(pg, committed_rename)
     w = start(pg, chase_switch, False)
     assert wait_for_waiters(pg, 1), "the permission switch did not wait on the row lock"
@@ -234,24 +259,93 @@ def test_a_permission_switch_off_waits_for_a_rename_and_keeps_it(pg):
     finish(w)
     d = doc(pg)
     assert d["assistant_name"] == "Max" and d["automations"]["invoice_chasing"]["enabled"] is False
+    assert without(d, "automations", "assistant_name") == without(full(), "automations")
+    assert without(d["automations"]["invoice_chasing"], "enabled") == \
+        without(__import__("services.automations", fromlist=["x"]).chase_settings({"enabled": False}), "enabled")
 
 
 def test_all_three_writers_queued_on_one_row_end_consistent(pg):
-    seed(pg, {**json.loads(json.dumps(CHASE_ON)), "assistant_name": "Old"})
+    seed(pg, {**full(), "assistant_name": "Old"})
     blocker = Blocker(pg, lambda d: d.update(blocker_mark=1))
-    stale = {"assistant_name": "Old", "automations": {"invoice_chasing": {"enabled": True}}, "x": 1}
+    stale = {**json.loads(json.dumps(PROTECTED)), "assistant_name": "Old", "x": 1}
     boxes = [start(pg, rename, "Max"), start(pg, generic_save, stale), start(pg, chase_switch, False)]
     assert wait_for_waiters(pg, 3), "not every writer waited on the row lock"
     blocker.commit()
     for b in boxes:
         finish(b)
     d = doc(pg)
-    # Whatever order the three ran in: the rename and the switch-off both survive; the generic save's own key
-    # lands; the stale name and the stale permission are never written back.
+    # Whatever order the three ran in: the rename and the switch-off both survive, every other protected key is
+    # exactly as seeded, and the stale name and the stale permission are never written back.
     assert d["assistant_name"] == "Max"
     assert d["automations"]["invoice_chasing"]["enabled"] is False
-    assert d["x"] == 1
+    assert without(d, "automations", "assistant_name", "x", "theme", "blocker_mark") == without(PROTECTED, "automations")
     assert rows(pg) == 1
+
+
+# ------------------------------------------- the real chat tools can't rename (§7) ---
+
+def test_real_write_capable_chat_tools_never_write_the_name(pg, monkeypatch):
+    """The real dispatcher against the real schema: the model asks every write-capable chat tool, with
+    `assistant_name` in its arguments. Nothing writes business_settings and the name is unchanged."""
+    import contextlib
+
+    import assistant_chat
+    import assistant_tools
+    import db as dbmod
+    from sqlalchemy import event
+    from services import ai_chat, ai_models, ai_router
+    from test_ai_chat import FakeOpenAI, oa_reply
+    seed(pg, {**full(), "assistant_name": "Sam"})
+    ai_router.reset_breakers()
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(ai_chat, "_record", lambda business_id, **kw: None)
+    monkeypatch.setattr(ai_models, "_choices", lambda: {"chat": [("openai", "gpt-5")],
+                                                       "chat_complex": [("openai", "gpt-5")]})
+    monkeypatch.setattr(ai_chat, "complex_refusal", lambda business_id: None)
+    monkeypatch.setattr(ai_chat.RESERVATIONS, "admit", lambda business_id, worst: None)
+    monkeypatch.setattr(assistant_chat, "OPENAI_API_KEY", "test")
+    monkeypatch.setattr(assistant_chat, "is_platform_admin", lambda *a, **k: False)
+    monkeypatch.setattr(assistant_chat, "resolve_conversation", lambda *a, **k: ("c1", A))
+    monkeypatch.setattr(assistant_chat, "get_business_for_user", lambda *a, **k: assistant_chat.BusinessContext(
+        id=A, name="MSG-2", timezone="Europe/London"))
+    monkeypatch.setattr(assistant_chat, "load_conversation_history", lambda *a, **k: [])
+    monkeypatch.setattr(assistant_chat, "save_message", lambda *a, **k: "m1")
+    monkeypatch.setattr(assistant_chat, "get_user_display_name", lambda *a, **k: "Mike")
+    for mod in (assistant_chat, assistant_tools):
+        monkeypatch.setattr(mod, "engine", pg.engine)
+
+    @contextlib.contextmanager
+    def ctx():
+        with Session(pg.engine) as s:
+            yield s
+    monkeypatch.setattr(dbmod, "get_session_context", ctx)
+    statements = []
+
+    def capture(conn, cursor, statement, params, context, executemany):
+        statements.append(statement)
+    event.listen(pg.engine, "before_cursor_execute", capture)
+    try:
+        writers = [t["function"]["name"] for t in assistant_tools.TOOL_DEFINITIONS
+                   if t["function"]["name"] in {"create_task", "create_calendar_event", "send_email",
+                                                "draft_email_reply", "send_invoice_chase", "send_quote"}]
+        assert len(writers) == 6
+        attempt = [{"id": f"t{i}", "name": n, "args": {"assistant_name": "Max", "title": "Max", "to": "a@example.invalid",
+                                                       "subject": "Max", "body": "Max"}}
+                   for i, n in enumerate(writers)]
+        fake = FakeOpenAI([oa_reply(None, attempt), oa_reply("Done.")])
+        monkeypatch.setattr(assistant_chat, "OpenAI", fake)
+        asyncio.run(assistant_chat.process_chat_message(user=SimpleNamespace(id=OWNER, email=None),
+                                                        message="call yourself Max"))
+    finally:
+        event.remove(pg.engine, "before_cursor_execute", capture)
+        ai_router.reset_breakers()
+    assert len(fake.calls) == 2
+    assert any("INSERT" in s.upper() for s in statements), "no tool reached the database"
+    writes = [s for s in statements
+              if "business_settings" in s.lower() and s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+              and "business_id = business_id" not in s.replace("business_id=business_id", "business_id = business_id")]
+    assert not writes, writes
+    assert doc(pg) == {**full(), "assistant_name": "Sam"}
 
 
 # ------------------------------------------------------- GET settings (§2) ---

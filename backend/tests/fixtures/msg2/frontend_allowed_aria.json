@@ -145,7 +145,7 @@
   "reason": "the default (§10)"
  },
  {
-  "file": "pages/AriaAutomationsSettings.tsx",
+  "file": "components/AssistantNameField.tsx",
   "line": "Reset to Aria",
   "reason": "the reset button's copy (§10)"
  }

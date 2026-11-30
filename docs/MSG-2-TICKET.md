@@ -178,7 +178,7 @@ scripts/rls-local.sh test
   - `useAssistantName()` reads `GET /v1/business/settings` under the query key `['v1','business','settings', userId]`. It returns "Aria" while loading and on error.
   - Sign-out removes every `['v1','business','settings', *]` query, and sign-in fetches fresh.
   - There's no in-app business switcher (the business comes from the signed-in user), so "switching business" means signing out and in as another user. A slow response for the earlier user is never shown for the next one.
-  - The rename field lives on `/settings/aria` (`AriaAutomationsSettings.tsx`).
+  - The rename field is `components/AssistantNameField.tsx`, mounted at the top of `/settings/aria` (`AriaAutomationsSettings.tsx`). The "Reset to Aria" text is its own JSX line, so the allow-list can name it exactly.
 - **Frontend allow-list:** `backend/tests/fixtures/msg2/frontend_allowed_aria.json` lists each allowed line **exactly** (file, trimmed line text, reason). There are no file-wide exemptions.
   - The board-meeting lines are listed with the reason "MSG-2b" and are removed in 2b.
   - The scanner is tested against allowed and forbidden examples.
@@ -208,6 +208,24 @@ scripts/rls-local.sh test
 | 10 Validation | NFC output (Ｍax stays); decomposed input; non-Latin; non-strings; normalisation with spaces and apostrophes; reasons asserted; logged once; two named businesses and freshness |
 | 11 Allow-list | exact lines with reasons, no file-wide exemptions; scanner self-tests; stale-entry test |
 | 12 Unspecified APIs | the conventions above are now the ticket's contract, each also tested through public behaviour |
+
+### Codex test review 2: where each finding is answered
+
+| Finding | Answer |
+|---|---|
+| 1 Chat no-write trivially passes | The real dispatcher now runs (no stand-in). On SQLite: made-up rename tools, refused by name. On PostgreSQL: the six real write-capable chat tools, with active plan data. Two create approval cards (so they really reached the database); none writes `business_settings`, and the name is unchanged. Also: `set_name` is called only by `main.py`, and an exact inventory of settings writers excludes the chat and tool modules. The model's reply is model behaviour (staging click test) |
+| 2 Logging test order | fresh business ids; once per business and per value |
+| 3 Reset allow-list location | the entry is moved to `components/AssistantNameField.tsx`; scanner self-test updated |
+| 4 Protected keys | every protected category (automations, outreach_*, xero_*, accounting_duplicates, whatsapp_briefings, aria_memory) plus an unprotected key, compared exactly through rename/reset and each contention test |
+| 5 Refetch and page | a held-response test proving a GET after the PUT; the field operated through the real `AriaAutomationsSettings` page |
+| 6 Voice adversarial | instruction-shaped names through the real socket: the whole session config is equal apart from the identity line |
+| 7 Vitest optional | `check.sh` runs the installed Vitest binary unconditionally, fails if it isn't installed, and fails on zero test files |
+
+**Harness run on local PostgreSQL** (`scripts/rls-local.sh` container), before implementation:
+- the real invoice-chasing switch passes the lock test;
+- the stale generic save is shown waiting on the lock, then reverts the name, as predicted (red until `preserve_automations` protects it);
+- the real-tools test passes;
+- the rest are red on the missing module.
 
 ## Completion evidence (filled in by the builder)
 
