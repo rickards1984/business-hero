@@ -1,6 +1,6 @@
 # QUOTE-1: an estimator that wins work (RED: prices customers act on), v3.3
 
-**v2 (28 Nov 2026)** added Mike's decisions (D1–D5) and a contract answering Codex packet review 1. **v3.1 (30 Nov 2026)** added D6 and §M (living prices); **v3.2** answered Codex §M review 1 and **v3.3** answers §M review 2; §M review 3 is escalated (§M.E) (`audits/QUOTE-1-CODEX-M-REVIEW-{1,2}.md`, mapped in §L). **v3** answers packet review 2 (`audits/QUOTE-1-CODEX-PACKET-REVIEW-{1,2}.md`; mappings in §L). **Where the intent sections and the contract differ, the contract governs.**
+**v2 (28 Nov 2026)** added Mike's decisions (D1–D5) and a contract answering Codex packet review 1. **v3.1 (30 Nov 2026)** added D6 and §M (living prices); **v3.2** answered Codex §M review 1 and **v3.3** answers §M review 2; §M review 3's remaining points were decided by Mike (§M.E: option (a), one final review), and §E.1 is decided (B) (`audits/QUOTE-1-CODEX-M-REVIEW-{1,2}.md`, mapped in §L). **v3** answers packet review 2 (`audits/QUOTE-1-CODEX-PACKET-REVIEW-{1,2}.md`; mappings in §L). **Where the intent sections and the contract differ, the contract governs.**
 
 **North Star:** P2 and P8 (trust over cleverness: a wrong price costs more than a missing feature), P4 (the owner decides), P5 (what Aria learns is visible and editable), P7 (every call through the router), P9 (one business, sealed).
 
@@ -389,7 +389,7 @@ These are already recorded separately. (The **existing** send, email, WhatsApp, 
   - repeat research of a line;
   - an attempt too big for what's left.
 
-### §E.1 Escalated to Mike: how strict is the 50p cap? (review 3, finding 1)
+### §E.1 How strict is the 50p cap? (review 3, finding 1): **Mike chose B on 30 Nov 2026**
 Codex is right that §E's figure is an **estimate**. Web search returns pages whose length the providers don't let us cap exactly, so one research attempt can cost a little more than reserved. Mike's choice:
 
 - **Option B (recommended): 50p is the admission limit.**
@@ -402,7 +402,7 @@ Codex is right that §E's figure is an **estimate**. Web search returns pages wh
   - It cuts the results to a fixed length before the model reads them, so every attempt has a true maximum.
   - That needs a new supplier, so a new processor, cost and terms, and roughly one more PR.
 
-**Until Mike decides, the packet stays unapproved for §E. 1a doesn't depend on it, so 1a can proceed.**
+**Decided (30 Nov 2026): Option B.** 50p is the admission limit; a single attempt's overrun is recorded exactly and stops research for that quote. Option A is not built.
 
 ### §F. One engine for both entry points
 - `services/quote_engine.price_and_check(session, business_id, draft) → (lines, totals, issues)`. Both `generate_ai_quote` and the chat quote tool call it.
@@ -706,7 +706,7 @@ Codex is right that §E's figure is an **estimate**. Web search returns pages wh
   - uplift is switched off and the evidence is old (research isn't triggered for evidence still in a "used" or "uplifted" column);
   - labour is never researched.
 
-### §M.E Escalated to Mike (§M review 3; repair cycles exhausted)
+### §M.E Mike's decision (§M review 3; repair cycles exhausted)
 Codex's review 3 resolved most of reviews 1 and 2. Four points remain, all about **what happens when two things happen at once, or after a quote has been sent**. They concern 1b and 1e only. **1a (the price library) doesn't depend on any of them.**
 
 1. **When a quote counts as "issued"** (finding 1).
@@ -719,9 +719,7 @@ Codex's review 3 resolved most of reviews 1 and 2. Four points remain, all about
 4. **Correcting a price that's already been corrected** (finding 5).
    - **Proposed rule:** separate *which source line* an observation came from (unique) from *which revision* of it this is (a revision number). A correction adds a revision; a replay of the same import is a no-op.
 
-**Mike's choice:**
-- **(a), recommended:** approve one more Codex review of these four rules once they're written in.
-- **(b):** defer 1e's price history and nudges (M5, M7) to a later ticket, keeping uplift and the gate (M1–M4, M6) in 1b. Points 3 and 4 then move with them, and points 1 and 2 still need (a).
+**Decided (30 Nov 2026): option (a).** The four rules above are part of the contract (they bind M3, M5 and M7 and govern wherever those sections are less specific). Mike approved **one further Codex review** (§M review 4) of these rules; it is the last. If it still requests changes, the remaining points go back to Mike; no fifth cycle.
 
 **M9. Storage summary.**
 - **1b, migration 054:** `quotes` gains `issued_revision` and `issued_snapshot` jsonb (M3).
