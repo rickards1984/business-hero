@@ -269,4 +269,6 @@ scripts/rls-local.sh test
 |---|---|---|
 | P2 Legitimate script variants refused | Invisible marks are allowed wherever the mark rule allows them, and **ignored when comparing with the reserved words**, so `admin`+U+034F and `Siri`+U+FE0F are still refused, now as "can't be used". Invisible format characters (soft hyphen, tags, zero-width) remain refused by the letters rule; the Hangul filler letters are refused explicitly | Valid: Mongolian ᠭ᠋ᠠᠯ (FVS1), an ideographic variation sequence (葛 + U+E0100). Both fail on the review-1 code. Refused: `Gro`+U+180B+`k` folds to "grok" |
 
-- Status: implementation awaiting Codex code review 3 (the last cycle).
+**Codex code review 3 (`audits/MSG-2A-CODEX-CODE-REVIEW-3.md`): APPROVE, no findings.** 344,696 adversarial probes found no reserved-word bypass.
+
+- **Status: MSG-2a approved by Codex (code review 3, at c8606ae).** It's ready for Mike's push approval and merge. After merging, run `npm install` once in `frontend/client` (Vitest is new). Then run the staging click test (§8, 2a rows only).
