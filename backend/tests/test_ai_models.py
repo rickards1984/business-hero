@@ -31,9 +31,9 @@ TODAY = {
     "call_summary": [("openai", "gpt-6-luna"), ("anthropic", "claude-sonnet-5-5")],   # openai_utils
     "voice_aria": [("openai", "gpt-realtime-2")],     # realtime_voice
     "voice_receptionist": [("openai", "gpt-realtime-2")],
-    "transcribe": [("openai", "whisper-1")],
-    "speak": [("openai", "tts-1")],                   # main.py /v1/tts
-    "voice_preview": [("openai", "gpt-4o-mini-tts"), ("openai", "tts-1-hd"), ("openai", "tts-1")],
+    "transcribe": [("openai", "gpt-transcribe")],
+    "speak": [("openai", "gpt-realtime-2.1-mini")],                   # main.py /v1/tts
+    "voice_preview": [("openai", "gpt-realtime-2.1-mini")],
 }
 LEGACY_ENV = {"quote": "QUOTE_AI_MODEL", "meeting": "EXECUTIVE_MEETING_AI_MODEL",
               "voice_aria": "ARIA_REALTIME_MODEL", "voice_receptionist": "RECEPTIONIST_REALTIME_MODEL"}
@@ -91,7 +91,7 @@ def test_an_unknown_task_is_refused(m):
 
 
 def test_the_speech_fallbacks_are_kept_in_order(m):
-    assert m.mod.openai_models("voice_preview") == ["gpt-4o-mini-tts", "tts-1-hd", "tts-1"]
+    assert m.mod.openai_models("voice_preview") == ["gpt-realtime-2.1-mini"]
 
 
 # ------------------------------------------------------------- choices ---
@@ -175,9 +175,9 @@ def test_voice_and_speech_accept_only_models_their_code_is_known_to_serve(m, tas
 
 
 def test_a_voice_preview_choice_within_its_known_models_is_used(m):
-    choose(m, "voice_preview", [("openai", "tts-1-hd"), ("openai", "tts-1")])
+    choose(m, "voice_preview", [("openai", "gpt-realtime-2.1-mini")])
     m.mod.invalidate()
-    assert m.mod.openai_models("voice_preview") == ["tts-1-hd", "tts-1"]
+    assert m.mod.openai_models("voice_preview") == ["gpt-realtime-2.1-mini"]
 
 
 def test_voice_stays_with_openai(m):

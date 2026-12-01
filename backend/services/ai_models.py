@@ -42,15 +42,14 @@ CACHE_SECONDS = 60
 class Task:
     label: str
     default: tuple                      # ((provider, model), ...), best first
-    kind: str = "text"                  # text: priced by tokens; voice/speech/transcribe: by the minute or character
+    kind: str = "text"                  # text/speech: tokens; live voice/transcribe: minutes
     legacy_env: Optional[str] = None    # the Railway variable that chose the OpenAI model before AI-1
     openai_only: bool = False           # no other provider offers it (realtime voice, speech)
     providers: tuple = field(default=PROVIDERS)
     # Models this task's call site is known to work with, or None for any priced
     # text model (OpenAI chat sites adapt their settings through chat_params).
-    # Voice and speech are pinned: a different model may not serve the endpoint,
-    # and speech is costed at a fixed per-character rate (Codex AI-1a review 1,
-    # findings 3 and 4).
+    # Voice and speech are pinned: a different model may not serve the endpoint
+    # or have the modality prices needed by its adapter.
     compatible: Optional[tuple] = None
     # AI-1c (Codex review 1, finding 1): what the task's call site can really
     # use today. A site that still calls OpenAI's API once, with no failover,
@@ -109,13 +108,13 @@ TASKS = {
     "voice_receptionist": _t("Receptionist (realtime)", ("openai", "gpt-realtime-2"), kind="voice",
                              legacy_env="RECEPTIONIST_REALTIME_MODEL", openai_only=True,
                              compatible=("gpt-realtime-2",), max_chain=1),
-    "transcribe": _t("Speech to text", ("openai", "whisper-1"), kind="transcribe", openai_only=True,
-                     compatible=("whisper-1",), max_chain=1),
-    "speak": _t("Text to speech", ("openai", "tts-1"), kind="speech", openai_only=True, compatible=("tts-1",),
-                max_chain=1, ledger=("voice",)),
-    "voice_preview": _t("Receptionist voice previews", ("openai", "gpt-4o-mini-tts"), ("openai", "tts-1-hd"),
-                        ("openai", "tts-1"), kind="speech", openai_only=True,
-                        compatible=("gpt-4o-mini-tts", "tts-1-hd", "tts-1"), max_chain=3, ledger=("voice",)),
+    "transcribe": _t("Speech to text", ("openai", "gpt-transcribe"), kind="transcribe", openai_only=True,
+                     compatible=("gpt-transcribe", "whisper-1"), max_chain=1),
+    "speak": _t("Text to speech", ("openai", "gpt-realtime-2.1-mini"), kind="speech", openai_only=True,
+                compatible=("gpt-realtime-2.1-mini",), max_chain=1, ledger=("voice",)),
+    "voice_preview": _t("Receptionist voice previews", ("openai", "gpt-realtime-2.1-mini"),
+                        kind="speech", openai_only=True, compatible=("gpt-realtime-2.1-mini",),
+                        max_chain=1, ledger=("voice",)),
     # Outreach's purposes (services/ai_router.py keeps their defaults and env settings).
     "draft": _t("Outreach drafts", ("openai", "gpt-6.1-sol"), ledger=("draft",)),
     "research": _t("Outreach research", ("openai", "gpt-6.1-sol"), ledger=("research",)),
@@ -286,14 +285,16 @@ RETIRING = {
     # The snapshots retire; the plain names point to them.
     date(2027, 1, 14): ("gpt-4o", "gpt-4o-2024-08-06", "gpt-4o-2024-11-20", "gpt-4o-mini", "gpt-4o-mini-2024-07-18",
                         "gpt-4.1", "gpt-4.1-2025-04-14", "gpt-4.1-mini", "gpt-4.1-mini-2025-04-14"),
-    # Speech (Codex HK-3 review 1, finding 5). These need a migration of their
-    # own (VOICE-MIG): their replacements use other APIs. Listed so the admin
-    # page warns in time; gpt-realtime-2 is not affected.
+    # VOICE-MIG: old saved choices still need retirement enforcement.
+    # Speech now uses Realtime; live gpt-realtime-2 is not affected.
     date(2027, 1, 6): ("tts-1", "tts-1-hd", "gpt-4o-mini-tts", "gpt-4o-mini-tts-2025-03-20",
                        "gpt-4o-mini-tts-2025-12-15"),
-    date(2027, 2, 26): ("whisper-1",),
+    date(2027, 1, 20): ("gpt-realtime", "gpt-realtime-2025-08-28"),
+    date(2027, 2, 26): ("whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe",
+                        "gpt-4o-mini-transcribe-2025-12-15", "gpt-4o-transcribe-diarize"),
 }
 _RETIRES = {m: d for d, models in RETIRING.items() for m in models}
+_retired_logged: set = set()
 
 
 def _today() -> date:
@@ -309,7 +310,15 @@ def retires_on(provider: str, model: str) -> Optional[date]:
 
 def retired(provider: str, model: str) -> bool:
     on = retires_on(provider, model)
-    return on is not None and _today() >= on
+    is_retired = on is not None and _today() >= on
+    if is_retired:
+        key = (provider, _base_model(model))
+        with _state:
+            first = key not in _retired_logged
+            _retired_logged.add(key)
+        if first:
+            logger.error("[AI] %s has been retired by %s; refusing it", model, provider)
+    return is_retired
 
 
 def why_unusable(task_name: str, provider: str, model: str) -> Optional[str]:
@@ -329,9 +338,22 @@ def why_unusable(task_name: str, provider: str, model: str) -> Optional[str]:
         return f"{model} answers only through the Responses API, which this task doesn't use"
     if not os.environ.get(KEYS[provider]):
         return f"{provider} has no key set (add {KEYS[provider]} in Railway)"
+    if task.kind == "speech":
+        from services import ai_costs
+        try:
+            ai_costs.require_speech_priced(model)
+        except ai_costs.Unpriced:
+            return f"{provider}/{model} has no speech price"
+        return None
+    if task.kind == "transcribe":
+        from services.profit_guard import TRANSCRIBE_PENCE_PER_MINUTE
+        if model not in TRANSCRIBE_PENCE_PER_MINUTE:
+            return f"{provider}/{model} has no transcription price"
     if task.kind != "text":
         return None                   # metered by the minute or character, not ai_costs
     from services import ai_costs
+    if provider == "openai" and model in ai_costs.REALTIME_AUDIO_PRICES:
+        return f"{model} requires the Realtime API, which this text task does not use"
     try:
         ai_costs.require_priced(provider, model)
     except ai_costs.Unpriced:
@@ -378,13 +400,12 @@ def resolve(task_name: str) -> list:
     # can carry one) is dropped too. If that leaves nothing, the task's own
     # built-in defaults that still work, never the retired model (Codex HK-3
     # review 1, finding 1: QUOTE_AI_MODEL=gpt-5 kept calling gpt-5).
-    live = [(p, m) for p, m in chain if not retired(p, m)]
+    live = [(p, m) for p, m in chain if not retired(p, m)
+            and (TASKS[task_name].kind not in ("speech", "transcribe") or _usable(TASKS[task_name], p, m))]
     if live:
         return live
     built_in = [(p, m) for p, m in TASKS[task_name].default if not retired(p, m)]
     if built_in:
-        logger.error("[AI] %s: every model set for it has been retired; using %s", task_name,
-                     ", ".join(f"{p}/{m}" for p, m in built_in))
         return built_in
     return chain                      # nothing works: the call fails honestly, and the admin page says why
 
