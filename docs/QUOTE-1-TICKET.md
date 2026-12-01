@@ -721,6 +721,13 @@ Codex's review 3 resolved most of reviews 1 and 2. Four points remain, all about
 
 **Decided (30 Nov 2026): option (a).** The four rules above are part of the contract (they bind M3, M5 and M7 and govern wherever those sections are less specific). Mike approved **one further Codex review** (§M review 4) of these rules; it is the last. If it still requests changes, the remaining points go back to Mike; no fifth cycle.
 
+**§M review 4 (`audits/QUOTE-1-CODEX-M-REVIEW-4.md`, 1 Dec 2026): REQUEST CHANGES, back to Mike.** Rule 4 is resolved. Three gaps remain, each with the fix Codex specifies:
+- **P1, issuing:** keep **every** issued revision's snapshot (not one), say how a revision is selected for reproduction, and define success/failure when a provider accepts a send but the reply times out (a retry must not send twice).
+- **P1, locks:** one combined lock order covering the import advisory lock, evidence rows and nudge actions. As written, a nudge and an import can deadlock.
+- **P2, corrections:** a correction that moves an observation from one item key to another locks **both** keys in sorted order, then recomputes both.
+
+These affect 1b (issuing) and 1e (imports, nudges). **1a (the price library) is unaffected.**
+
 **M9. Storage summary.**
 - **1b, migration 054:** `quotes` gains `issued_revision` and `issued_snapshot` jsonb (M3).
 - **1b, migration 055:**
