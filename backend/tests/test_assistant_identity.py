@@ -108,6 +108,7 @@ def put_raw(engine, value, bid=A):
     ("Siân", "Siân"), ("Zoë", "Zoë"), ("Zoë", "Zoë"),            # decomposed input is stored NFC
     ("Ana Sofia", "Ana Sofia"), ("Мария", "Мария"), ("さくら", "さくら"),
     ("Ｍax", "Ｍax"),                                                  # NFC output, not NFKC (§3)
+    ("नमस्ते", "नमस्ते"),                                              # visible combining marks stay valid
     ("x" * 24, "x" * 24),
 ])
 def test_valid_names_are_stored_in_nfc(raw, expected):
@@ -130,6 +131,9 @@ def test_valid_names_are_stored_in_nfc(raw, expected):
     ("Ale'xa", "can't be used"), ("Ｓｉｒｉ", "can't be used"), ("Copilot", "can't be used"),
     ("Business Hero", "can't be used"), ("Business-Hero", "can't be used"), ("BusinessHero", "can't be used"),
     ("fuck", "can't be used"),
+    # Codex MSG-2a code review 1: invisible marks after a reserved word (they display as that word)
+    ("admin\u034f", "letters"), ("Siri\ufe0f", "letters"), ("Max\u3164", "letters"), ("Ma\u00adx", "letters"),
+    ("Siri\U000E0001", "letters"),
 ])
 def test_invalid_names_are_refused_with_the_reason(raw, reason):
     with pytest.raises(ident().InvalidName) as exc:

@@ -105,6 +105,16 @@ describe('useAssistantName', () => {
     expect(screen.getByTestId('name').textContent).toBe('Aria');
   });
 
+  it('is Aria again when a refetch fails after a name was loaded (Codex code review 1)', async () => {
+    installFetch('auto');
+    server.names['user-a'] = 'Max';
+    const { client } = renderWith(<Name />);
+    await waitFor(() => expect(screen.getByTestId('name').textContent).toBe('Max'));
+    vi.stubGlobal('fetch', vi.fn(async () => json(500, { detail: 'boom' })));
+    await act(async () => { await client.refetchQueries({ queryKey: ['v1', 'business', 'settings', 'user-a'] }); });
+    await waitFor(() => expect(screen.getByTestId('name').textContent).toBe('Aria'));
+  });
+
   it('is Aria and makes no request when signed out', async () => {
     installFetch('auto');
     auth.user = null;

@@ -2,6 +2,9 @@ import { useEffect } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '@/contexts/AuthContext';
 import { apiRequest } from '@/lib/queryClient';
+import { dropOtherUsersSettings, settingsKey } from '@/lib/settingsCache';
+
+export { SETTINGS_KEY, settingsKey } from '@/lib/settingsCache';
 
 /**
  * MSG-2a (docs/MSG-2-TICKET.md §5, §10): the name this business gives its assistant.
@@ -10,12 +13,6 @@ import { apiRequest } from '@/lib/queryClient';
  * another. "Aria" while loading, on error and when signed out.
  */
 export const DEFAULT_ASSISTANT_NAME = 'Aria';
-
-export const SETTINGS_KEY = ['v1', 'business', 'settings'] as const;
-
-export function settingsKey(userId: string | null | undefined) {
-  return [...SETTINGS_KEY, userId ?? null] as const;
-}
 
 interface SettingsResponse {
   assistant_name?: string;
@@ -27,21 +24,19 @@ export function useAssistantName(): string {
   const client = useQueryClient();
 
   useEffect(() => {
-    // A change of signed-in user (or signing out) drops every other user's settings.
-    client.removeQueries({
-      queryKey: SETTINGS_KEY,
-      predicate: (q) => q.queryKey[3] !== userId,
-    });
+    // AuthProvider does this for the whole app (it outlives every page); this covers a hook that sees the
+    // change first.
+    dropOtherUsersSettings(client, userId);
   }, [client, userId]);
 
-  const { data } = useQuery<SettingsResponse>({
+  const { data, isError } = useQuery<SettingsResponse>({
     queryKey: settingsKey(userId),
     queryFn: async () => (await apiRequest('GET', '/v1/business/settings')).json(),
     enabled: !!userId,
     staleTime: 5 * 60 * 1000,
   });
 
-  if (!userId) return DEFAULT_ASSISTANT_NAME;
+  if (!userId || isError) return DEFAULT_ASSISTANT_NAME;   // a failed refetch never keeps an older name
   const name = data?.assistant_name;
   return typeof name === 'string' && name.trim() ? name : DEFAULT_ASSISTANT_NAME;
 }

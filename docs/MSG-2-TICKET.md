@@ -255,4 +255,12 @@ scripts/rls-local.sh test
 
 **One test correction (for the reviewer):** in `useAssistantName.test.tsx`, the fake `GET /v1/automations/invoice-chasing` reply now has the real response's full shape (`automations.CHASE_DEFAULTS`: `weekdays_only`, `customer_gap_days`, `daily_cap`, `paused_customers` added). The reply it had before is one the API never sends, and the page crashed on it (`paused_customers.length`). Nothing the test asserts has changed.
 
-- Status: tests approved (Codex test reviews 1–3); implementation awaiting Codex code review 1.
+**Codex code review 1 (`audits/MSG-2A-CODEX-CODE-REVIEW-1.md`): REQUEST CHANGES (repair cycle 1 of 3).** Each finding has a regression test that fails without its fix (checked by reverting the fix):
+
+| Finding | Fix | Regression test |
+|---|---|---|
+| P2 Sign-out doesn't reliably clear the cached name (AppShell unmounts every reader first) | `AuthProvider`, which outlives every page, drops the settings cache on sign-out or a change of user (`lib/settingsCache.ts`, shared with the hook) | `contexts/AuthContext.settings.test.tsx`: the real `AuthProvider`, production query defaults (`refetchOnMount: false`), readers unmounted on sign-out; the same user signs back in and sees a rename made meanwhile |
+| P2 Invisible marks pass the reserved-name check | Unicode default-ignorable characters (and the Hangul fillers) are refused anywhere in the name; visible combining marks are still accepted | `admin`+U+034F, `Siri`+U+FE0F, `Max`+U+3164, a soft hyphen, a tag character; "नमस्ते" still valid |
+| P3 A failed refetch keeps the previous name | The hook returns "Aria" when the query is in error | "is Aria again when a refetch fails after a name was loaded" |
+
+- Status: implementation awaiting Codex code review 2.
