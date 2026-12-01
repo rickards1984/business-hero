@@ -38,9 +38,10 @@ _LENGTH = f"The name must be between 1 and {MAX_LEN} characters."
 _LETTERS = ("The name can only use letters, with single spaces, apostrophes or hyphens between them, "
             "and must start and end with a letter.")
 
-# Characters that display as nothing (Unicode Default_Ignorable_Code_Point, plus the Hangul fillers, which are
-# "letters"). Some are combining marks, so the mark rule alone would admit "admin" + U+034F or "Siri" + U+FE0F,
-# which look exactly like a refused name (Codex MSG-2a code review 1).
+# Characters that display as nothing (Unicode Default_Ignorable_Code_Point). Some are combining marks with a
+# real job in a script (Mongolian free variation selectors, ideographic variation selectors), so they are allowed
+# where the mark rule allows them (Codex MSG-2a code review 2), but they are IGNORED when a name is compared with
+# the reserved words: "admin" + U+034F or "Siri" + U+FE0F is refused as "admin" / "Siri" (code review 1).
 _INVISIBLE_RANGES = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5),
                      (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164),
                      (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
@@ -50,6 +51,10 @@ _INVISIBLE_RANGES = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x11
 def _invisible(ch: str) -> bool:
     cp = ord(ch)
     return any(lo <= cp <= hi for lo, hi in _INVISIBLE_RANGES)
+
+
+# The Hangul fillers are "letters" that display as nothing and have no use in a name.
+_FILLER_LETTERS = {"\u115f", "\u1160", "\u3164", "\uffa0"}
 
 
 _logged: set = set()      # (business, hash of value): the name itself is never kept or logged
@@ -73,7 +78,7 @@ def _is_mark(ch: str) -> bool:
 
 def _folded(name: str) -> str:
     folded = unicodedata.normalize("NFKC", name).casefold()
-    return "".join(ch for ch in folded if ch not in _JOINERS)
+    return "".join(ch for ch in folded if ch not in _JOINERS and not _invisible(ch))
 
 
 def validate(raw) -> str:
@@ -87,7 +92,7 @@ def validate(raw) -> str:
         raise InvalidName(_LETTERS)
     previous = ""
     for ch in name:
-        if _invisible(ch):
+        if ch in _FILLER_LETTERS:
             raise InvalidName(_LETTERS)
         if ch in _JOINERS:
             if previous in _JOINERS:

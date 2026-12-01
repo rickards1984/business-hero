@@ -109,6 +109,8 @@ def put_raw(engine, value, bid=A):
     ("Ana Sofia", "Ana Sofia"), ("Мария", "Мария"), ("さくら", "さくら"),
     ("Ｍax", "Ｍax"),                                                  # NFC output, not NFKC (§3)
     ("नमस्ते", "नमस्ते"),                                              # visible combining marks stay valid
+    ("\u182d\u180b\u1820\u182f", "\u182d\u180b\u1820\u182f"),               # Mongolian variant (FVS1) stays valid
+    ("\u845b\U000E0100", "\u845b\U000E0100"),                                # an ideographic variation sequence
     ("x" * 24, "x" * 24),
 ])
 def test_valid_names_are_stored_in_nfc(raw, expected):
@@ -131,9 +133,10 @@ def test_valid_names_are_stored_in_nfc(raw, expected):
     ("Ale'xa", "can't be used"), ("Ｓｉｒｉ", "can't be used"), ("Copilot", "can't be used"),
     ("Business Hero", "can't be used"), ("Business-Hero", "can't be used"), ("BusinessHero", "can't be used"),
     ("fuck", "can't be used"),
-    # Codex MSG-2a code review 1: invisible marks after a reserved word (they display as that word)
-    ("admin\u034f", "letters"), ("Siri\ufe0f", "letters"), ("Max\u3164", "letters"), ("Ma\u00adx", "letters"),
-    ("Siri\U000E0001", "letters"),
+    # Codex MSG-2a code reviews 1 and 2: invisible characters never hide a reserved word (they're ignored when
+    # comparing); invisible format characters and filler letters are refused outright
+    ("admin\u034f", "can't be used"), ("Siri\ufe0f", "can't be used"), ("Gro\u180bk", "can't be used"),
+    ("Max\u3164", "letters"), ("Ma\u00adx", "letters"), ("Siri\U000E0001", "letters"),
 ])
 def test_invalid_names_are_refused_with_the_reason(raw, reason):
     with pytest.raises(ident().InvalidName) as exc:

@@ -263,4 +263,10 @@ scripts/rls-local.sh test
 | P2 Invisible marks pass the reserved-name check | Unicode default-ignorable characters (and the Hangul fillers) are refused anywhere in the name; visible combining marks are still accepted | `admin`+U+034F, `Siri`+U+FE0F, `Max`+U+3164, a soft hyphen, a tag character; "नमस्ते" still valid |
 | P3 A failed refetch keeps the previous name | The hook returns "Aria" when the query is in error | "is Aria again when a refetch fails after a name was loaded" |
 
-- Status: implementation awaiting Codex code review 2.
+**Codex code review 2 (`audits/MSG-2A-CODEX-CODE-REVIEW-2.md`): REQUEST CHANGES (repair cycle 2 of 3).** The three review-1 fixes were confirmed. One new P2: refusing every invisible character also refused legitimate script spellings (a Mongolian free variation selector, which Unicode documents as an alternate spelling).
+
+| Finding | Fix | Regression test |
+|---|---|---|
+| P2 Legitimate script variants refused | Invisible marks are allowed wherever the mark rule allows them, and **ignored when comparing with the reserved words**, so `admin`+U+034F and `Siri`+U+FE0F are still refused, now as "can't be used". Invisible format characters (soft hyphen, tags, zero-width) remain refused by the letters rule; the Hangul filler letters are refused explicitly | Valid: Mongolian ᠭ᠋ᠠᠯ (FVS1), an ideographic variation sequence (葛 + U+E0100). Both fail on the review-1 code. Refused: `Gro`+U+180B+`k` folds to "grok" |
+
+- Status: implementation awaiting Codex code review 3 (the last cycle).
