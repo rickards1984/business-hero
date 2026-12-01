@@ -6,6 +6,7 @@ import { useOutreachOwner } from '@/hooks/useOutreachData';
 import OutreachReplyCard from '@/components/OutreachReplyCard';
 import { apiRequest } from '@/lib/queryClient';
 import { pastWithholdAt, useClockTick, WITHHELD_TEXT } from '@/lib/outreachWithhold';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 /**
  * NS-B10 — one of Aria's drafts, awaiting the owner's tap.
@@ -70,6 +71,7 @@ function whenText(p: Record<string, any>): string {
 }
 
 export default function ApprovalCard({ proposal, onChanged }: { proposal: Proposal; onChanged?: (card: Proposal) => void }) {
+  const assistantName = useAssistantName();
   const { data: me } = useMe();
   const owner = useOutreachOwner(me?.id);
   const tick = useClockTick();   // re-render at the contact's deadline even with no refresh
@@ -261,7 +263,7 @@ export default function ApprovalCard({ proposal, onChanged }: { proposal: Propos
         )}
         {card.status === 'dismissed' && <Typography variant="body2" color="text.secondary">Dismissed.</Typography>}
         {(card.status === 'expired' || (card.status === 'proposed' && expired)) && (
-          <Typography variant="body2" color="text.secondary">Expired. Ask Aria again.</Typography>
+          <Typography variant="body2" color="text.secondary">Expired. Ask {assistantName} again.</Typography>
         )}
       </Stack>
     </Paper>

@@ -50,7 +50,8 @@ function installFetch(mode: 'auto' | 'manual') {
       }
       if (url.endsWith('/v1/automations/invoice-chasing') && method === 'GET') {
         return json(200, { enabled: false, first_after_days: 7, every_days: 7, max_auto_stage: 3,
-                           start_hour: 9, end_hour: 17 });                  // the page's normal load
+                           start_hour: 9, end_hour: 17, weekdays_only: true, customer_gap_days: 7,
+                           daily_cap: 20, paused_customers: [] });          // the real shape (automations.CHASE_DEFAULTS)
       }
       return json(404, { detail: 'not found' });
     };

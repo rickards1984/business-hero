@@ -215,6 +215,7 @@ class BusinessSettingsResponse(BaseModel):
     settings: Dict[str, Any]
     created_at: datetime
     updated_at: datetime
+    assistant_name: str = "Aria"      # MSG-2: the resolved name; never part of the editable document
 
 
 class BusinessSettingsUpdate(BaseModel):

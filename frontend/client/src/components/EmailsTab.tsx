@@ -42,6 +42,7 @@ import { supabase } from '@/lib/supabase';
 import { TASK_CATEGORIES, TASK_PRIORITIES } from '@/lib/taskConstants';
 import { CATEGORY_BORDER, CATEGORY_CHIP, INBOX_CATEGORIES, categoryLabel, isImportant } from '@/lib/inboxCategories';
 import { latestOnly, sortingMovedOn } from '@/lib/inboxView';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 // ARIA-1a: Mike's categories, plus All and Important (the one rule).
 const CATEGORIES = [
@@ -96,6 +97,7 @@ interface EmailsTabProps {
 }
 
 export default function EmailsTab({ businessId }: EmailsTabProps) {
+  const assistantName = useAssistantName();
   const navigate = useNavigate();
   const [emails, setEmails] = useState<EmailMessageItem[]>(() => {
     try {
@@ -303,10 +305,10 @@ export default function EmailsTab({ businessId }: EmailsTabProps) {
       const sorted = result.sorted_count ?? 0;
       const free = result.skipped_count ?? 0;
       if (result.busy) {
-        setSnackbar({ open: true, severity: 'info', message: 'Aria is sorting your mail right now. It will be ready in a moment.' });
+        setSnackbar({ open: true, severity: 'info', message: `${assistantName} is sorting your mail right now. It will be ready in a moment.` });
       } else if (result.failed) {
         setSnackbar({ open: true, severity: 'error',
-          message: `Aria couldn't sort ${result.waiting_count || 'some'} email${result.waiting_count === 1 ? '' : 's'} just now. She'll try again at the next check.` });
+          message: `${assistantName} couldn't sort ${result.waiting_count || 'some'} email${result.waiting_count === 1 ? '' : 's'} just now. She'll try again at the next check.` });
       } else if (sorted + free === 0) {
         setSnackbar({ open: true, severity: 'info', message: 'Nothing new to sort: everything is sorted.' });
       } else {
@@ -316,7 +318,7 @@ export default function EmailsTab({ businessId }: EmailsTabProps) {
       }
       await Promise.all([loadEmailsRef.current(), loadSortingRef.current()]);
     } catch {
-      setSnackbar({ open: true, message: "Couldn't reach Aria to sort just now. Try again in a moment.", severity: 'error' });
+      setSnackbar({ open: true, message: `Couldn't reach ${assistantName} to sort just now. Try again in a moment.`, severity: 'error' });
     } finally {
       setAnalyzing(false);
     }
@@ -437,7 +439,7 @@ export default function EmailsTab({ businessId }: EmailsTabProps) {
         <Box sx={{ minWidth: 0 }}>
           <Typography variant="h6" fontWeight={600}>Inbox</Typography>
           <Typography variant="body2" color="text.secondary" data-testid="sorting-status">
-            Aria sorts new mail {sorting?.schedule ?? 'every 15 minutes, weekdays 7am to 7pm'}
+            {assistantName} sorts new mail {sorting?.schedule ?? 'every 15 minutes, weekdays 7am to 7pm'}
             {sorting?.last_sorted_at ? ` · last sorted ${when(sorting.last_sorted_at)}` : ''}
             {nextCheckText ? ` · next check ${nextCheckText}` : ''}
             {sorting && sorting.waiting > 0 ? ` · ${sorting.waiting} waiting` : ''}
@@ -733,7 +735,7 @@ export default function EmailsTab({ businessId }: EmailsTabProps) {
                         Create Task
                       </Button>
                     </Tooltip>
-                    <Tooltip title="Ask Aria about this email">
+                    <Tooltip title={`Ask ${assistantName} about this email`}>
                       <Button
                         size="small"
                         variant="text"
@@ -746,7 +748,7 @@ export default function EmailsTab({ businessId }: EmailsTabProps) {
                           '&:hover': { color: 'primary.main' },
                         }}
                       >
-                        Ask Aria
+                        Ask {assistantName}
                       </Button>
                     </Tooltip>
                   </Box>

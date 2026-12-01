@@ -37,6 +37,7 @@ import {
   analyzeEmails,
 } from '@/lib/emailApi';
 import { INBOX_CATEGORIES } from '@/lib/inboxCategories';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 // ARIA-1a: Mike's categories (lib/inboxCategories), plus All and Important.
 const CATEGORIES = [
@@ -71,6 +72,7 @@ function timeAgo(dateStr: string | null | undefined): string {
 }
 
 export default function Inbox() {
+  const assistantName = useAssistantName();
   const navigate = useNavigate();
   const { user, loading: authLoading } = useAuth();
   const [loading, setLoading] = useState(true);
@@ -141,13 +143,13 @@ export default function Inbox() {
       const result = await analyzeEmails();
       const done = (result.sorted_count ?? 0) + (result.skipped_count ?? 0);
       if (result.failed) {
-        setError("Aria couldn't sort some emails just now. She'll try again at the next check.");
+        setError(`${assistantName} couldn't sort some emails just now. She'll try again at the next check.`);
       } else {
         setSuccessMsg(done ? `Sorted ${done} new email${done === 1 ? '' : 's'}` : 'Nothing new to sort: everything is sorted.');
       }
       await loadMessages();
     } catch (err: any) {
-      setError(err.message || "Couldn't reach Aria to sort just now");
+      setError(err.message || `Couldn't reach ${assistantName} to sort just now`);
     } finally {
       setAnalyzing(false);
     }

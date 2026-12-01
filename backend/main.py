@@ -16,7 +16,7 @@ from typing import Optional, List, Dict, Any
 from contextlib import asynccontextmanager
 from cryptography.fernet import Fernet
 
-from fastapi import FastAPI, Depends, HTTPException, Query, Request, status, UploadFile, File
+from fastapi import FastAPI, Body, Depends, HTTPException, Query, Request, status, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.security import APIKeyHeader
@@ -1479,9 +1479,11 @@ async def get_business_settings(
     session: Session = Depends(get_session)
 ):
     """Get business settings. Returns default empty settings if not yet created."""
+    from services import assistant_identity
     statement = select(BusinessSettings).where(BusinessSettings.business_id == business.id)
     settings = session.exec(statement).first()
-    
+    assistant_name = assistant_identity.name(session, business.id)   # MSG-2: resolved, "Aria" by default
+
     if not settings:
         # Return default settings if not found
         return BusinessSettingsResponse(
@@ -1489,15 +1491,17 @@ async def get_business_settings(
             business_id=str(business.id),
             settings={},
             created_at=datetime.utcnow(),
-            updated_at=datetime.utcnow()
+            updated_at=datetime.utcnow(),
+            assistant_name=assistant_name,
         )
-    
+
     return BusinessSettingsResponse(
         id=str(settings.id),
         business_id=str(settings.business_id),
         settings=settings.settings,
         created_at=settings.created_at,
-        updated_at=settings.updated_at
+        updated_at=settings.updated_at,
+        assistant_name=assistant_name,
     )
 
 
@@ -1513,11 +1517,35 @@ def preserve_automations(incoming: dict, existing: dict) -> dict:
     # BRIEF-1: the WhatsApp briefings' delivery claims, so a save can never cause a second send.
     protected = lambda k: (k == "automations" or k.startswith("outreach_") or k.startswith("xero_")
                            or k == "accounting_duplicates" or k == "whatsapp_briefings"
-                           or k == "aria_memory")   # BM-4: written only through /executive-meetings/memory
+                           or k == "aria_memory"    # BM-4: written only through /executive-meetings/memory
+                           or k == "assistant_name")   # MSG-2: written only through /v1/business/assistant-name
     out = {k: v for k, v in (incoming or {}).items() if not protected(k)}
     if isinstance(existing, dict):
         out.update({k: v for k, v in existing.items() if protected(k)})
     return out
+
+
+@app.put("/v1/business/assistant-name", tags=["Business"])
+def update_assistant_name(
+    body: Dict[str, Any] = Body(...),
+    auth_ctx: dict = Depends(get_user_business_context),
+    session: Session = Depends(get_session),
+):
+    """MSG-2: {"name": "Max"} sets the assistant's name, {"name": null} resets it to Aria.
+    Only an active owner of this business (403 otherwise); an invalid name is 422 with the reason."""
+    from types import SimpleNamespace
+    from services import assistant_identity
+    business = SimpleNamespace(id=str(auth_ctx["business_id"]))
+    try:
+        resolved = assistant_identity.set_name(session, business, auth_ctx.get("user_id"), body.get("name"))
+    except assistant_identity.NotOwner as exc:
+        session.rollback()
+        raise HTTPException(status_code=403, detail=str(exc))
+    except assistant_identity.InvalidName as exc:
+        session.rollback()
+        raise HTTPException(status_code=422, detail=str(exc))
+    session.commit()
+    return {"assistant_name": resolved}
 
 
 @app.put("/v1/business/settings", response_model=BusinessSettingsResponse, tags=["Business"])
@@ -1549,13 +1577,15 @@ async def update_business_settings(
     
     session.commit()
     session.refresh(settings)
-    
+    from services import assistant_identity
+
     return BusinessSettingsResponse(
         id=str(settings.id),
         business_id=str(settings.business_id),
         settings=settings.settings,
         created_at=settings.created_at,
-        updated_at=settings.updated_at
+        updated_at=settings.updated_at,
+        assistant_name=assistant_identity.name(session, business.id),
     )
 
 

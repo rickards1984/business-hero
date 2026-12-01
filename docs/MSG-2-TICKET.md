@@ -238,5 +238,21 @@ scripts/rls-local.sh test
 
 ## Completion evidence (filled in by the builder)
 
-- `./check.sh full` output:
-- Status: approved (Codex packet review 5)
+**MSG-2a, built 1 Dec 2026 by Claude.**
+- `./check.sh full`: **green**: tsc, Vitest 13/13, ruff, pytest 5,804 passed / 411 skipped, preflight.
+- `scripts/rls-local` PostgreSQL: `test_assistant_identity_pg.py` 13/13 (lock queueing with all three writers, real write tools, GET settings).
+- `test_assistant_identity.py` 130/130; `test_assistant_identity_frontend.py` 5/5 (no unlisted user-visible "Aria").
+
+**What was built**
+- `services/assistant_identity.py`: `validate`, `prompt_line`, `name`, `set_name` (§10 contracts). `set_name` begins the transaction, checks the active owner `FOR SHARE`, then `settings_row.ensure` and `FOR UPDATE` on the settings row: the same row lock as the generic PUT and the standing permissions.
+- `main.py`: `PUT /v1/business/assistant-name` (403 / 422 with the reason); `assistant_name` is a protected key in `preserve_automations`; GET and PUT settings return the resolved `assistant_name` (`schemas.BusinessSettingsResponse`).
+- Chat: the identity line after every rule, before the owner's notes. **If the lookup fails, chat uses "Aria" and logs a warning** rather than failing the turn (found by the existing `test_aria_no_unapproved_actions.py`, which builds the prompt with no settings table).
+- Voice: the two rewordings; the name resolved once in the session-start checks (with the "Aria" fallback on error).
+- `get_business_overview` returns `assistant_name`.
+- Frontend: `hooks/useAssistantName.ts`, `components/AssistantNameField.tsx` mounted at the top of `/settings/aria` (also while the chase settings are loading or failed), and 126 lines in 21 files using the hook. Module-level text became functions of the name (`departments`, `settings`, `points`, `stepLabel`, `doingLabel`).
+- After a save, the field **cancels** any first settings load still in flight before refetching. TanStack Query v5 otherwise hands a refetch the in-flight request that started before the save, and the old name came back.
+- `vitest.config.ts`: a placeholder `VITE_API_BASE_URL` for tests (`config/env.ts` refuses to load without one; every test stubs `fetch`).
+
+**One test correction (for the reviewer):** in `useAssistantName.test.tsx`, the fake `GET /v1/automations/invoice-chasing` reply now has the real response's full shape (`automations.CHASE_DEFAULTS`: `weekdays_only`, `customer_gap_days`, `daily_cap`, `paused_customers` added). The reply it had before is one the API never sends, and the page crashed on it (`paused_customers.length`). Nothing the test asserts has changed.
+
+- Status: tests approved (Codex test reviews 1–3); implementation awaiting Codex code review 1.

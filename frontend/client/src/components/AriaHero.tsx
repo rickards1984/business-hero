@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useMe } from '@/hooks/useMe';
 import { apiRequest } from '@/lib/queryClient';
 import { briefingLines, unavailable, useDashboardData } from '@/hooks/useDashboardData';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 /**
  * NS-B7 Stage 2 — Aria front and centre (round-2 option A). On desktop it
@@ -16,6 +17,7 @@ function greeting(): string {
 }
 
 export default function AriaHero({ variant }: { variant: 'band' | 'card' }) {
+  const assistantName = useAssistantName();
   const navigate = useNavigate();
   const { data: me } = useMe();
   const data = useDashboardData(me?.id);
@@ -51,14 +53,14 @@ export default function AriaHero({ variant }: { variant: 'band' | 'card' }) {
   };
 
   return (
-    <section className={`aria-hero aria-hero-${variant}`} aria-label="Aria, your AI business partner">
+    <section className={`aria-hero aria-hero-${variant}`} aria-label={`${assistantName}, your AI business partner`}>
       <div className="aria-hero-portrait">
         <img
           className="aria-hero-avatar"
           src="/aria-avatar-320.webp"
           srcSet="/aria-avatar-160.webp 160w, /aria-avatar-320.webp 320w, /aria-avatar-640.jpg 640w"
           sizes={variant === 'band' ? '168px' : '72px'}
-          alt="Aria, your AI business partner"
+          alt={`${assistantName}, your AI business partner`}
         />
         {variant === 'band' && (
           <span className="aria-hero-status">
@@ -68,7 +70,7 @@ export default function AriaHero({ variant }: { variant: 'band' | 'card' }) {
         )}
       </div>
       <div className="aria-hero-body">
-        <div className="aria-hero-meta">Aria · your AI business partner · {today}</div>
+        <div className="aria-hero-meta">{assistantName} · your AI business partner · {today}</div>
         <h1 className="aria-hero-greeting">{greeting()}{ownerName ? `, ${ownerName}` : ''}.</h1>
         <p className="aria-hero-briefing" aria-live="polite">
           {loading && lines.length === 0
@@ -80,17 +82,17 @@ export default function AriaHero({ variant }: { variant: 'band' | 'card' }) {
                 : 'Nothing needs you right now: no drafts waiting, nothing overdue, no emails flagged for action and no high-priority tasks.'}
         </p>
         <form className="aria-hero-ask" onSubmit={ask}>
-          <label htmlFor={`aria-ask-${variant}`} className="aria-hero-visually-hidden">Ask Aria</label>
+          <label htmlFor={`aria-ask-${variant}`} className="aria-hero-visually-hidden">Ask {assistantName}</label>
           <input
             id={`aria-ask-${variant}`}
             value={question}
             onChange={e => setQuestion(e.target.value)}
-            placeholder="Ask Aria anything — “how did we do this month compared with last?”"
+            placeholder={`Ask ${assistantName} anything — “how did we do this month compared with last?”`}
             autoComplete="off"
           />
           <button type="submit" className="aria-hero-send" aria-label="Ask">Ask</button>
           <button type="button" className="aria-hero-talk" onClick={() => navigate('/app/assistant/chat?voice=1')}
-            aria-label="Talk to Aria">
+            aria-label={`Talk to ${assistantName}`}>
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
               <path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4" />
             </svg>

@@ -28,6 +28,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { apiRequest } from '@/lib/queryClient';
 import RealtimeVoice from '@/components/RealtimeVoice';
 import ApprovalCard, { Proposal } from '@/components/ApprovalCard';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 type ChatRole = 'user' | 'assistant';
 
@@ -52,6 +53,7 @@ interface AssistantChatProps {
 }
 
 export default function AssistantChat({ embedded = false }: AssistantChatProps) {
+  const assistantName = useAssistantName();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { user, loading: authLoading } = useAuth();
@@ -152,7 +154,7 @@ export default function AssistantChat({ embedded = false }: AssistantChatProps) 
   if (authLoading) {
     return (
       <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '60vh' }}>
-        <LoadingMessage messages={["Aria is getting ready..."]} icon="🤖" />
+        <LoadingMessage messages={[`${assistantName} is getting ready...`]} icon="🤖" />
       </Box>
     );
   }
@@ -208,7 +210,7 @@ export default function AssistantChat({ embedded = false }: AssistantChatProps) 
                 <Typography variant="caption" sx={{ mb: 1, display: 'block', color: 'hsl(var(--muted-foreground))' }}>Transcript</Typography>
                 {messages.slice(-6).map((msg, i) => (
                   <Typography key={i} variant="body2" sx={{ mb: 0.5, color: msg.role === 'user' ? '#a78bfa' : 'hsl(var(--foreground))', fontStyle: msg.role === 'user' ? 'italic' : 'normal' }}>
-                    {msg.role === 'user' ? 'You: ' : 'Aria: '}{msg.content.slice(0, 100)}{msg.content.length > 100 ? '...' : ''}
+                    {msg.role === 'user' ? 'You: ' : `${assistantName}: `}{msg.content.slice(0, 100)}{msg.content.length > 100 ? '...' : ''}
                   </Typography>
                 ))}
               </Paper>
@@ -235,7 +237,7 @@ export default function AssistantChat({ embedded = false }: AssistantChatProps) 
                 src="/aria-avatar-160.webp"
                 srcSet="/aria-avatar-160.webp 160w, /aria-avatar-320.webp 320w, /aria-avatar-640.jpg 640w"
                 sizes="120px"
-                alt="Aria"
+                alt={`${assistantName}`}
                 style={{ width: 120, height: 120, borderRadius: '50%', objectFit: 'cover', boxShadow: '0 8px 30px rgba(139,92,246,0.2)', position: 'relative' }}
               />
             </Box>
@@ -251,7 +253,7 @@ export default function AssistantChat({ embedded = false }: AssistantChatProps) 
                 WebkitTextFillColor: 'transparent',
               }}
             >
-              Meet Aria
+              Meet {assistantName}
             </Typography>
 
             <Typography sx={{ fontSize: '0.875rem', color: 'hsl(var(--muted-foreground))', mb: 5, maxWidth: 360 }}>
@@ -284,7 +286,7 @@ export default function AssistantChat({ embedded = false }: AssistantChatProps) 
                     transition: 'all 200ms cubic-bezier(0.4,0,0.2,1)',
                   }}
                 >
-                  Talk to Aria
+                  Talk to {assistantName}
                 </Button>
 
                 <Typography sx={{ fontSize: '0.8125rem', color: (t) => (t.palette.mode === 'dark' ? 'rgba(232,230,225,0.4)' : t.palette.text.disabled), mb: 4 }}>
@@ -293,7 +295,7 @@ export default function AssistantChat({ embedded = false }: AssistantChatProps) 
               </>
             ) : (
               <Typography sx={{ fontSize: '0.875rem', color: 'hsl(var(--muted-foreground))', mb: 4, maxWidth: 360 }}>
-                {voiceStatus?.message ?? 'Type a message below to talk to Aria.'}
+                {voiceStatus?.message ?? `Type a message below to talk to ${assistantName}.`}
               </Typography>
             )}
 
@@ -415,7 +417,7 @@ export default function AssistantChat({ embedded = false }: AssistantChatProps) 
               ))}
               {loading && (
                 <Box sx={{ alignSelf: 'flex-start', p: 2 }}>
-                  <LoadingMessage messages={["Aria is thinking...", "Pulling together the best answer for you..."]} icon="🤖" />
+                  <LoadingMessage messages={[`${assistantName} is thinking...`, "Pulling together the best answer for you..."]} icon="🤖" />
                 </Box>
               )}
               <div ref={messagesEndRef} />
@@ -461,7 +463,7 @@ export default function AssistantChat({ embedded = false }: AssistantChatProps) 
                 },
               }}
             >
-              <Tooltip title={thinkHarder ? 'Aria will think harder about your next message' : 'Think harder: use Aria\'s strongest model for the next message'}>
+              <Tooltip title={thinkHarder ? `${assistantName} will think harder about your next message` : `Think harder: use ${assistantName}'s strongest model for the next message`}>
                 <Button
                   onClick={() => setThinkHarder((v) => !v)}
                   aria-pressed={thinkHarder}
@@ -483,7 +485,7 @@ export default function AssistantChat({ embedded = false }: AssistantChatProps) 
               <TextField
                 inputRef={inputRef}
                 fullWidth
-                placeholder="Ask Aria anything..."
+                placeholder={`Ask ${assistantName} anything...`}
                 value={input}
                 onChange={(event) => setInput(event.target.value)}
                 onKeyDown={(event) => {
