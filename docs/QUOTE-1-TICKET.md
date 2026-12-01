@@ -721,15 +721,75 @@ Codex's review 3 resolved most of reviews 1 and 2. Four points remain, all about
 
 **Decided (30 Nov 2026): option (a).** The four rules above are part of the contract (they bind M3, M5 and M7 and govern wherever those sections are less specific). Mike approved **one further Codex review** (§M review 4) of these rules; it is the last. If it still requests changes, the remaining points go back to Mike; no fifth cycle.
 
-**§M review 4 (`audits/QUOTE-1-CODEX-M-REVIEW-4.md`, 1 Dec 2026): REQUEST CHANGES, back to Mike.** Rule 4 is resolved. Three gaps remain, each with the fix Codex specifies:
+**§M review 4 (`audits/QUOTE-1-CODEX-M-REVIEW-4.md`, 1 Dec 2026): REQUEST CHANGES, back to Mike; resolved by his choice (a) below.** Rule 4 is resolved. Three gaps remain, each with the fix Codex specifies:
 - **P1, issuing:** keep **every** issued revision's snapshot (not one), say how a revision is selected for reproduction, and define success/failure when a provider accepts a send but the reply times out (a retry must not send twice).
 - **P1, locks:** one combined lock order covering the import advisory lock, evidence rows and nudge actions. As written, a nudge and an import can deadlock.
 - **P2, corrections:** a correction that moves an observation from one item key to another locks **both** keys in sorted order, then recomputes both.
 
 These affect 1b (issuing) and 1e (imports, nudges). **1a (the price library) is unaffected.**
 
+**Decided (1 Dec 2026): Mike chose (a).** Codex's three fixes are written into the contract below (§M.F), with no further plan review. They're enforced where the code is: the **1b and 1e test reviews** must show a test for each scenario in §M.F before any implementation is written.
+
+### §M.F Review 4 fixes (part of the contract; they override M3, M5, M7 and M9 where those are less specific)
+
+**F1. Issuing: every issued revision is kept, and a send is never repeated by accident (1b).**
+- **Storage (migration 054, replacing the two `quotes` columns in M9):**
+  - `quote_revision_snapshots` (business_id, quote_id, revision, snapshot jsonb, created_at). Primary key (business_id, quote_id, revision). Rows are **never updated or deleted**.
+  - `quote_deliveries` (business_id, id, quote_id, revision, channel, idempotency_key unique, state, provider_ref, created_at, resolved_at). `state` is one of `pending`, `sent`, `failed`, `unknown`.
+  - `quotes.issued_revision` stays, as a pointer to the **latest** issued revision.
+- **When a revision counts as issued:** it has at least one delivery in `sent` or `unknown`. A snapshot whose deliveries all `failed` freezes nothing, and the revision stays editable.
+- **An external send (email, WhatsApp, messenger, `/send`) takes three steps:**
+  1. **One transaction:** the gate (M3), then the snapshot row (inserted if it's not already there), then a `pending` delivery with a fresh idempotency key. Commit.
+  2. **The provider call,** outside the transaction. It sends the snapshot's content and passes the idempotency key wherever the provider supports one.
+  3. **One transaction:** the delivery becomes `sent` (the provider accepted it), `failed` (the provider refused it explicitly) or `unknown` (a timeout or dropped connection after the request left). `sent` and `unknown` move `issued_revision` and the quote's status.
+- **Retries:**
+  - A `failed` delivery can be retried freely. That's a new delivery, gated again.
+  - An `unknown` delivery is **never retried automatically.**
+    - Where the provider honours idempotency keys, a retry reuses the **same key and delivery row**, so the provider de-duplicates it.
+    - Where it doesn't, the owner sees "This may already have reached the customer" and must confirm. That confirmed re-send is a new delivery.
+  - A `pending` delivery older than 15 minutes (a crash between steps 1 and 3) becomes `unknown` under the same rule.
+- **Local actions** (clean PDF, convert to invoice) are one transaction: the gate, the snapshot, a `sent` delivery and the action itself. If the PDF or invoice fails, the whole transaction rolls back and nothing is frozen.
+- **Choosing which revision to reproduce:**
+  - `/generate-pdf`, `/convert-to-invoice` and a re-send take an optional `revision`. The default is `issued_revision` (the latest issued).
+  - Only issued revisions can be reproduced. Each one is rebuilt from **its own snapshot** and is never blocked by later evidence.
+  - Converting a revision that's been superseded needs explicit confirmation ("Revision 1 was replaced by revision 2 on <date>").
+- **Tests (PostgreSQL):**
+  - Issue revision 1, edit it, then issue revision 2. Reproduce each one, and check the output is identical to its own snapshot. The default reproduces revision 2.
+  - The provider accepts and then times out → `unknown`, and the revision is issued. A retry reuses the key, so the provider is called once with that key. With no idempotency support, the re-send needs confirmation.
+  - The provider refuses → `failed`, and nothing is frozen. The retry is gated and issued as normal.
+  - A crash after step 1 → `unknown` after 15 minutes.
+  - A failed PDF → rollback, with no snapshot and no delivery.
+
+**F2. One lock order for everything (1b and 1e).** Locks are taken in the level order below, and in sorted order within a level. **No transaction takes a lower level after a higher one.**
+
+| Level | Lock | Taken by |
+|---|---|---|
+| 1 | `pg_advisory_xact_lock` per price key (business, supplier, item key, unit, pack size), all of a transaction's keys in sorted order | anything that inserts, corrects, moves or deletes an observation: imports, corrections, a nudge's "Update" or "Enter today's price" |
+| 2 | The quote row, `FOR UPDATE` | the gate (M3) |
+| 3 | Evidence rows (`business_rates`, `supplier_prices`, `price_observations`), ordered by table then id: `FOR SHARE` to read, `FOR UPDATE` to write | the gate, checks, nudge validation, evidence writers |
+| 4 | `quote_index_state`: `FOR SHARE` to read, `FOR UPDATE` to promote | the gate, checks, index promotion |
+| 5 | The nudge row, `FOR UPDATE` | nudge actions and mutes |
+
+- **Keys are found first and locked second.**
+  - A transaction works out its key set with an unlocked read, then takes the level-1 locks, then re-reads under the lock.
+  - If the key set has changed, it rolls back and starts again (at most 3 times, then a "please try again" error).
+- **A nudge action** therefore takes its advisory locks *before* any evidence row. That's the deadlock in Codex's scenario, and it can no longer happen.
+- **Safety net:** a PostgreSQL deadlock or serialization error (40P01 or 40001) is retried at most 3 times, and logged. **The tests require zero retries** in the scenarios below.
+- **Tests (PostgreSQL, both orders):**
+  - Codex's interleaving: a nudge's "Enter today's price" against an import of the same key;
+  - the gate against an import;
+  - a check against an index promotion;
+  - two multi-item imports with overlapping keys in opposite orders.
+
+**F3. A correction that moves an observation to another key (1e).**
+- Moving an observation from key A to key B (a different pack size, unit or item) takes the level-1 locks on **both A and B, in sorted order**, before it changes anything. It then **recomputes the canonical price for both**.
+- Deleting an observation locks and recomputes its key. A replay is still a no-op (§M.E rule 4).
+- **Tests (PostgreSQL):**
+  - Move A → B while an import updates A. A's and B's canonical prices are both correct afterwards, whichever transaction commits first.
+  - Move A → B → A: the revision history is kept, and both canonical prices are correct.
+
 **M9. Storage summary.**
-- **1b, migration 054:** `quotes` gains `issued_revision` and `issued_snapshot` jsonb (M3).
+- **1b, migration 054:** `quotes` gains `issued_revision` (the latest issued); new tables `quote_revision_snapshots` (every issued revision, never changed) and `quote_deliveries` (each attempt, with idempotency key and state). See §M.F F1.
 - **1b, migration 055:**
   - `as_of`, `price_category`, `valid_until`, `validity_source`, `reviewed_on` and `version` on `business_rates` and `supplier_prices`, where each applies;
   - the single-row, platform-level `quote_index_state`: in-use release id, suspended, version. It starts pointing at the 1a file;
