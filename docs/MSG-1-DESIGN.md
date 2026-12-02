@@ -1,6 +1,6 @@
 # MSG — Aria Messenger: our own messaging app (DESIGN, v4)
 
-**Status:** proposed, design only. v2 answered Codex design review 1 (`audits/MSG-1-CODEX-DESIGN-REVIEW-1.md`); v3 answered review 2; v4 answers review 3 (`audits/MSG-1-CODEX-DESIGN-REVIEW-3.md`, one P1). §10 maps every finding to its answer; §11 lists what review 3 carried into the task packets. Next: Codex design review 4, then Mike accepts the boundary (CLAUDE.md: no large implementation stream begins before both). Each ticket then gets its own AGENTS.md §6 task packet (`docs/MSG-n-TICKET.md`) with negative acceptance criteria, required tests and verification commands, reviewed before it starts.
+**Status:** accepted by Mike 27 Nov 2026 (§12) after Codex design review 4 approved. **2 Dec 2026: §4.3a (a colleague, not a feed) added at Mike's direction, D10; under Codex review 5.** History: v2 answered Codex design review 1 (`audits/MSG-1-CODEX-DESIGN-REVIEW-1.md`); v3 answered review 2; v4 answers review 3 (`audits/MSG-1-CODEX-DESIGN-REVIEW-3.md`, one P1). §10 maps every finding to its answer; §11 lists what review 3 carried into the task packets. Next: Codex design review 4, then Mike accepts the boundary (CLAUDE.md: no large implementation stream begins before both). Each ticket then gets its own AGENTS.md §6 task packet (`docs/MSG-n-TICKET.md`) with negative acceptance criteria, required tests and verification commands, reviewed before it starts.
 **Owner:** Mike. **Author:** Claude Code. **Date:** 27 Nov 2026.
 **Builds on:** NS-B10 (approval cards, `services/aria_actions.py`), AI-1 (router), ARIA-1/1b (inbox, reply learning, 046), BH-012 (metering), PROFIT-1 (`profit_guard`), BRIEF-1 (`services/whatsapp_briefings.py`), OUT top-ups (`services/outreach_billing.py`), the Capacitor shell (commit 357b324).
 
@@ -72,6 +72,7 @@ Server-enforced, each with tests; prompt wording is never the control (`test_ari
 | "Add a task to order the skip" | Task created, with Undo (D3) | owner-requested internal write |
 | *photos* + "quote this bathroom" | Vision quote via the router, saved as a **draft** quote; card links to it | owner-requested internal write; send stays on the Quotes page |
 | "Write a risk assessment for Hill Street" | Document stored in Business Hero; card offers Save to Drive | internal write; Drive save is a card |
+| "Write us a holiday policy" / "a method statement for the Smith job" | Policy or document drafted from the business's own details, stored in Business Hero; card offers Save to Drive (OneDrive with MSG-11) | internal write; Drive save is a card |
 | "Put the Smith quote in my Drive" | Only a quote reviewed at its current revision (§5.5) | card bound to that revision and destination |
 | "Draft replies to today's enquiries and tell me when done" / "every Friday, who hasn't paid?" | Background job (§5.8) | job capability set; outward steps become cards; ends when cards are prepared |
 
@@ -82,6 +83,22 @@ Server-enforced, each with tests; prompt wording is never the control (`test_ari
 - One brief per user per local date (unique key); opening the app early generates it once and the scheduled run then skips. Figures carry an "as of" time; a brief older than 12 hours says so.
 - Independent of `whatsapp_configs`. BRIEF-1's weekly/monthly WhatsApp summaries, task reminders and alerts keep running unchanged; whether to retire them later is D7.
 - Brief model cost is free to the customer but recorded in platform metering and capped per business per day.
+
+### 4.3a A colleague, not a feed (Mike, 2 Dec 2026)
+
+Mike's rule for everything Aria raises unprompted (the brief, proactive messages and push): **she reports what she did that matters and what she can do next, and otherwise says nothing.** It applies to MSG-1 (in-chat proactive messages), MSG-6 (brief and push) and MSG-10 (job summaries). Each point below is a server-side rule with tests, not prompt wording.
+
+- **Quiet by default.** An item with nothing in it is left out: no "0 invoices chased", no "no missed calls". A day with nothing worth saying gets a one-line brief ("Nothing needs you this morning") and **no push**.
+- **Outcomes, not activity.** She reports what happened and what it changed: "Chased Smith & Co's £1,200 invoice, 14 days late" — mentioned only when a chase was actually sent (AUTO-1's standing permission, if the owner has switched it on, or a card the owner approved). Raw activity logs stay on the dashboard.
+- **Summaries, not lists.** Repeated events are grouped into one line with the counts that matter: "6 calls answered: 2 visits booked, 1 wants a quote, 3 handled." A tap opens the detail; the dashboard keeps the full list.
+- **Every item earns its place.** It either helps the owner decide or comes with an offer as a chip or card: "Two more invoices are over 30 days. I can chase them — approve?" Offers never bypass R2: outward actions are still cards.
+- **Short.** A brief has at most 5 items, ranked: money at risk, customers waiting (important emails, callbacks, quote requests), today's diary, then the rest; the remainder goes behind "and 3 smaller things". Push only for urgent items (an important customer email, a missed call that asks for a callback, a card about to expire), at most 3 a day outside the brief, never in quiet hours.
+- **Important, not all, email.** The brief names only emails ARIA-1 sorts as needing the owner (customers, suppliers awaiting an answer, anything money- or deadline-related), one line each with an offer to draft the reply. Newsletters and notifications are never mentioned.
+- **She learns what's noise.** Each item type keeps a per-user dismissal count; after 3 dismissals with no action in 30 days that type stops being *offered* (it can still be asked for) until the owner re-enables it in Settings → Aria. Nothing is suppressed that's urgent by the push rule.
+- **The dashboard is one tap away from every item** ("Open in Business Hero"), on the exact record.
+- **No new autonomy.** This section changes what Aria *says*, never what she may *do*. Reports cover only existing standing permissions (AUTO-1 invoice chasing, OUT-11 outreach), the receptionist, owner-approved cards and background jobs.
+
+Tests (in each ticket that shows the item): a zero count never appears; a quiet day sends no push; grouping and ranking with more than 5 items; a chase is reported only when its action record is `sent`; the dismissal threshold and re-enable; every figure grounded (R5).
 
 ### 4.4 Renaming the assistant
 
@@ -270,6 +287,7 @@ Each ticket adds the Aria read tools for its own data and grounding tests for ev
 - **D6 — Allowances and top-up price:** set from beta cost data at ≥ 60% margin. Starting proposal to be confirmed after two weeks' beta: Starter 300 credits/month, Pro 1,500, Business 4,000.
 - **D7 — BRIEF-1 WhatsApp summaries:** keep running alongside the messenger brief for now (recommended), and decide after the beta.
 - **D8 — Store name:** "Business Hero", the assistant's name inside (recommended).
+- **D10 — Colleague, not a feed (§4.3a):** agreed by Mike 2 Dec 2026.
 - **D9 — iOS payments:** offer top-ups by Apple in-app purchase too, 15% to Apple (recommended); Android consumption-only at first.
 
 (v1's D4 "always allow saving to Drive" and D5 "OneDrive app folder" are withdrawn: R2 forbids the first; the second doesn't work for work accounts.)
