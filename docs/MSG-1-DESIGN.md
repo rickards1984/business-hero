@@ -1,6 +1,6 @@
 # MSG — Aria Messenger: our own messaging app (DESIGN, v4)
 
-**Status:** accepted by Mike 27 Nov 2026 (§12) after Codex design review 4 approved. **2 Dec 2026: §4.3a (a colleague, not a feed) added at Mike's direction, D10; v4 answers Codex design reviews 5–7 (`audits/MSG-1-CODEX-DESIGN-REVIEW-5.md` to `-7.md`). Review 7 used the third repair cycle; v4's review needs Mike's go-ahead (AGENTS.md).** History: v2 answered Codex design review 1 (`audits/MSG-1-CODEX-DESIGN-REVIEW-1.md`); v3 answered review 2; v4 answers review 3 (`audits/MSG-1-CODEX-DESIGN-REVIEW-3.md`, one P1). §10 maps every finding to its answer; §11 lists what review 3 carried into the task packets. Next: Codex design review 4, then Mike accepts the boundary (CLAUDE.md: no large implementation stream begins before both). Each ticket then gets its own AGENTS.md §6 task packet (`docs/MSG-n-TICKET.md`) with negative acceptance criteria, required tests and verification commands, reviewed before it starts.
+**Status:** accepted by Mike 27 Nov 2026 (§12) after Codex design review 4 approved. **2 Dec 2026: §4.3a (a colleague, not a feed) added at Mike's direction, D10; v4 answers Codex design reviews 5–7 (`audits/MSG-1-CODEX-DESIGN-REVIEW-5.md` to `-7.md`). Review 7 used the third repair cycle; Mike approved review 8, whose one P2 (window by record time) is answered in v5 without a further review.** History: v2 answered Codex design review 1 (`audits/MSG-1-CODEX-DESIGN-REVIEW-1.md`); v3 answered review 2; v4 answers review 3 (`audits/MSG-1-CODEX-DESIGN-REVIEW-3.md`, one P1). §10 maps every finding to its answer; §11 lists what review 3 carried into the task packets. Next: Codex design review 4, then Mike accepts the boundary (CLAUDE.md: no large implementation stream begins before both). Each ticket then gets its own AGENTS.md §6 task packet (`docs/MSG-n-TICKET.md`) with negative acceptance criteria, required tests and verification commands, reviewed before it starts.
 **Owner:** Mike. **Author:** Claude Code. **Date:** 27 Nov 2026.
 **Builds on:** NS-B10 (approval cards, `services/aria_actions.py`), AI-1 (router), ARIA-1/1b (inbox, reply learning, 046), BH-012 (metering), PROFIT-1 (`profit_guard`), BRIEF-1 (`services/whatsapp_briefings.py`), OUT top-ups (`services/outreach_billing.py`), the Capacitor shell (commit 357b324).
 
@@ -95,7 +95,7 @@ Mike's rule for everything Aria raises unprompted (the brief, proactive messages
 
 **2. Events: fixed predicates, one per type.** Each source is a function returning events after §5.1 visibility is applied (an event a user can't see is never counted, grouped or pushed). An event has a **stable identity** `event_key` (the type plus the record id, e.g. `invoice_overdue:<invoice id>`), a **state** `state_key` (the facts that would make it worse: days-overdue band, newest message id in the thread, minutes to expiry band), `money_pence` (0 where none), `occurred_at`, and a link to its record.
 
-**Window rule** for "since the previous brief": the half-open interval (previous brief's `generated_at`, this brief's `generated_at`], timestamps in UTC, using `executed_at` for chases, the payment date for money in, `started_at` for calls and the finish time for jobs. With no previous brief (the first one, or after more than 7 days without one) the interval starts 24 hours before this brief.
+**Window rule** for "since the previous brief": events are selected by **when Business Hero first recorded them**, never by their business date, so a payment dated today but synced after the brief, or a late sync, is still reported. Each of these types keeps a durable per-user cursor (`proactive_cursors`: business_id, user_id, type, recorded_at, record_id; the highest already reported); a brief takes records with recorded-at after the cursor, deduplicated by record id (an event already in `proactive_events` for that user is never reported as new again), and advances the cursor in the same transaction that stores the brief. Recorded-at is the row's insert time (`created_at`) for payments, calls and jobs and `executed_at` for chases; payment date, call time and so on are only displayed. With no cursor yet (the first brief, or none for more than 7 days) it starts 24 hours before this brief.
 
 | Type | Eligible when | Window | Rank |
 |---|---|---|---|
@@ -131,9 +131,9 @@ Mike's rule for everything Aria raises unprompted (the brief, proactive messages
 
 **7. The dashboard is one tap away** from every line ("Open in Business Hero"), on the exact record, or the filtered list for a grouped line.
 
-**Migrations:** `proactive_events`, `proactive_deliveries` and `proactive_preferences` join migration 051 (MSG-6, with `push_devices`). MSG-1's in-chat proactive messages wait for 051, or ship without them.
+**Migrations:** `proactive_events`, `proactive_deliveries`, `proactive_cursors` and `proactive_preferences` join migration 051 (MSG-6, with `push_devices`). MSG-1's in-chat proactive messages wait for 051, or ship without them.
 
-**Tests (in the ticket that shows each item):** each predicate's positive and negative cases, including every non-`done` chase and reply state, an approved-but-unsent reply, an archived or settled invoice, an unresolved chase blocking a new offer, and a resolved callback; a zero count never appears; grouping before ranking with more than 5 lines and stable tie-breaks; a quiet day with all sources `ok` (no push) versus `stale` (named, no push) versus `unavailable` (named, push); push cap under two concurrent workers; an overdue invoice in consecutive briefs with a brief-ready push each day while its own event push is sent once; an outgoing email never an `email_awaiting` event, and an inbound one followed by a synced outgoing reply none either; first-brief window for every "since the previous brief" type; re-alert only on a worse `state_key`; a first brief with no previous one; generic push payloads (R6); same-business other-user items invisible; dismissal counting (distinct items, per user, ignore ≠ dismiss, re-enable resets, urgent unaffected); a chip tap goes through the turn authorisation; every figure grounded (R5).
+**Tests (in the ticket that shows each item):** each predicate's positive and negative cases, including every non-`done` chase and reply state, an approved-but-unsent reply, an archived or settled invoice, an unresolved chase blocking a new offer, and a resolved callback; a zero count never appears; grouping before ranking with more than 5 lines and stable tie-breaks; a quiet day with all sources `ok` (no push) versus `stale` (named, no push) versus `unavailable` (named, push); push cap under two concurrent workers; an overdue invoice in consecutive briefs with a brief-ready push each day while its own event push is sent once; an outgoing email never an `email_awaiting` event, and an inbound one followed by a synced outgoing reply none either; first-brief window for every "since the previous brief" type; a payment dated today but recorded after the brief, and a late sync, each reported once in the next brief; re-alert only on a worse `state_key`; a first brief with no previous one; generic push payloads (R6); same-business other-user items invisible; dismissal counting (distinct items, per user, ignore ≠ dismiss, re-enable resets, urgent unaffected); a chip tap goes through the turn authorisation; every figure grounded (R5).
 
 ### 4.4 Renaming the assistant
 
@@ -285,7 +285,7 @@ Mike's rule for everything Aria raises unprompted (the brief, proactive messages
 | 048 | MSG-3 | `aria_credit_balances`, `aria_credit_reservations`, `aria_credit_ledger`, `aria_credit_purchases` |
 | 049 | MSG-4 | `assistant_attachments`, private bucket and storage policies; alter `quotes` (source, quote_revision, reviewed_revision, operation_key UNIQUE, created_via) |
 | 050 | MSG-7 | `account_deletions` |
-| 051 | MSG-6 | `push_devices`, `proactive_events`, `proactive_deliveries`, `proactive_preferences` (§4.3a) |
+| 051 | MSG-6 | `push_devices`, `proactive_events`, `proactive_deliveries`, `proactive_cursors`, `proactive_preferences` (§4.3a) |
 | 052 | MSG-9 | `business_documents` (with operation_key, created_via), `storage_connections`; extend `aria_actions_type_chk` (today set in 037) with `save_to_drive` |
 | 053 | MSG-10 | `aria_job_schedules`, `aria_jobs`; `assistant_tool_calls` reused for job steps |
 
@@ -406,6 +406,12 @@ Each ticket adds the Aria read tools for its own data and grounding tests for ev
 | 1 first-brief windows | §4.3a §2 window rule, shared by all four "since the previous brief" types |
 | 2 sent mail as awaiting | `email_awaiting` requires an inbound message |
 | 3 brief-ready push identity | its own key per user per brief date, separate from event pushes and their cap |
+
+### Codex review 8 (§4.3a v4)
+
+| Finding | Answer |
+|---|---|
+| 1 date-only payments missed | window rule now uses recorded-at with a durable per-user cursor and record-id dedupe; business dates display only |
 
 ## 11 · Carried into the task packets (Codex review 3, not design blockers)
 
