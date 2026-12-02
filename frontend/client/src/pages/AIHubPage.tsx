@@ -6,6 +6,7 @@ import CeoBriefingTab from '@/components/CeoBriefingTab';
 import BookingSettingsPanel from '@/components/BookingSettingsPanel';
 import BoardMeeting from '@/pages/BoardMeeting';
 import { useMe } from '@/hooks/useMe';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 type SubTab = 'board-meeting' | 'aria' | 'receptionist' | 'briefing' | 'booking';
 
@@ -18,6 +19,7 @@ const VALID_SUB_TABS: SubTab[] = [
 ];
 
 export default function AIHubPage() {
+  const assistantName = useAssistantName();
   const { data: me } = useMe();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -58,7 +60,7 @@ export default function AIHubPage() {
           onClick={() => setSubTab('aria')}
           className={`glass-panel sub-tab-btn ${subTab === 'aria' ? 'active-sub-tab' : ''}`}
         >
-          Aria
+          {assistantName}
         </button>
         <button
           onClick={() => setSubTab('receptionist')}

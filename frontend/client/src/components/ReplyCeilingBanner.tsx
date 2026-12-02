@@ -2,11 +2,13 @@ import { Alert, AlertTitle, Button, Stack, Typography } from '@mui/material';
 import { useNavigate } from 'react-router-dom';
 import { OutreachRecord, useOutreachData } from '@/hooks/useOutreachData';
 import { BoostInbox } from '@/components/OutreachSetupWizard';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 // OUT-19 E (Mike's decision 2): replies never wait on the cold-email limits,
 // but each inbox has a daily safety ceiling. When replies get close to it,
 // the owner gets three choices, in a click or two.
 export default function ReplyCeilingBanner({ businessId }: { businessId: string }) {
+  const assistantName = useAssistantName();
   const q = useOutreachData(businessId, 'inboxes/headroom');
   const navigate = useNavigate();
   const near: OutreachRecord[] = (q.data as OutreachRecord | undefined)?.near_ceiling || [];
@@ -24,7 +26,7 @@ export default function ReplyCeilingBanner({ businessId }: { businessId: string 
       {near.map(b => <BoostInbox key={b.mailbox_id} businessId={businessId} mailboxId={String(b.mailbox_id)} email={b.email} compact />)}
     </Stack>
     <Typography variant="caption" component="p" sx={{ mt: 1 }}>
-      "I'll reply myself": each reply shows Aria's briefing — who wrote, what they asked, her suggested answer and the facts behind it — to send from your own email.
+      "I'll reply myself": each reply shows {assistantName}'s briefing — who wrote, what they asked, her suggested answer and the facts behind it — to send from your own email.
       A second inbox needs warming up before it sends. A boost raises an inbox's cold emails a step at a time (30, 40, then 50 a day) once its record is proven; replies get room as well.
     </Typography>
   </Alert>;

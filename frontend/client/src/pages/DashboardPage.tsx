@@ -17,6 +17,7 @@ import { useOutreachEnabled } from '@/hooks/useOutreachEntry';
 import { isBlocking } from '@/components/ReceptionistUsage';
 import { ago, useDashboardData } from '@/hooks/useDashboardData';
 import './DashboardPage.css';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 /**
  * NS-B7 Stage 2 — the Aria home (round-2 option A). On desktop the hero sits
@@ -53,6 +54,7 @@ export default function DashboardPage() {
 }
 
 function DashboardContent() {
+  const assistantName = useAssistantName();
   const { data: me } = useMe();
   const isMobile = useShellMobile();  // the shell's own decision (review 1, finding 7)
   const navigate = useNavigate();
@@ -106,8 +108,8 @@ function DashboardContent() {
         <Alert severity="error" sx={{ mb: 2 }}
           action={<button className="btn btn-sm" onClick={() => navigate('/app/ai?tab=receptionist')}>Manage</button>}>
           {usage.state === 'spend_cap_reached'
-            ? 'Your monthly cap for extra voice minutes has been reached: the receptionist is not answering new calls and Aria\'s voice is paused.'
-            : 'This month\'s voice minutes are used up: the receptionist is not answering new calls and Aria\'s voice is paused.'}
+            ? `Your monthly cap for extra voice minutes has been reached: the receptionist is not answering new calls and ${assistantName}'s voice is paused.`
+            : `This month's voice minutes are used up: the receptionist is not answering new calls and ${assistantName}'s voice is paused.`}
         </Alert>
       )}
 
@@ -118,7 +120,7 @@ function DashboardContent() {
       <section className="home-section" aria-label="Needs you">
         <div className="home-section-head">
           <h2>Needs you</h2>
-          <span>Aria drafts. You approve. She acts once, signed as your AI assistant.</span>
+          <span>{assistantName} drafts. You approve. She acts once, signed as your AI assistant.</span>
         </div>
         {outreachOn && (d.outreachPending.isError || d.outreachHandedOver.isError) && <Alert severity="info">Outreach replies unavailable. Outreach history access is required.</Alert>}
         {outreachOn && <ReplyCeilingBanner businessId={businessId} />}
@@ -143,7 +145,7 @@ function DashboardContent() {
           <div className="home-empty">Your drafts couldn't be loaded just now.</div>
         ) : cards.length === 0 && (replies.length > 0 || outreachReplies.length > 0) ? null : cards.length === 0 ? (
           <div className="home-empty">
-            Nothing is waiting for your approval. Ask Aria to draft an email, chase an invoice,
+            Nothing is waiting for your approval. Ask {assistantName} to draft an email, chase an invoice,
             book something or add a task, and it will appear here for a tap.
           </div>
         ) : (
@@ -158,9 +160,9 @@ function DashboardContent() {
       </section>
 
       {(d.summary.data?.automated?.length ?? 0) > 0 && (
-        <section className="home-section" aria-label="What Aria did on her own">
+        <section className="home-section" aria-label={`What ${assistantName} did on her own`}>
           <div className="home-section-head">
-            <h2>What Aria did on her own</h2>
+            <h2>What {assistantName} did on her own</h2>
             <button type="button" className="home-link" onClick={() => navigate('/app/settings/aria')}>Rules</button>
           </div>
           <ul className="home-tasks">
@@ -204,7 +206,7 @@ function DashboardContent() {
             loading={d.usage.isLoading} failed={d.usage.isError}
             figure={usage && `${usage.used_minutes} of ${usage.allowance_minutes}`}
             line={usage && (usage.by_source
-              ? `Receptionist ${usage.by_source.receptionist ?? '0.0'} · Aria ${usage.by_source.aria_voice ?? '0.0'}`
+              ? `Receptionist ${usage.by_source.receptionist ?? '0.0'} · ${assistantName} ${usage.by_source.aria_voice ?? '0.0'}`
               : `${usage.remaining_minutes} left this month`)} />
           <Tile name="Tasks" onClick={() => setShowTasks(true)}
             loading={d.tasks.isLoading} failed={d.tasks.isError}
@@ -213,7 +215,7 @@ function DashboardContent() {
               ? `${d.tasks.data.highPriorityTasks} high priority` : 'Nothing high priority')} />
           <Tile name="Board meeting" onClick={() => navigate('/app/board-meeting')}
             loading={false} failed={false}
-            figure="Hold one" line="Aria reviews the month with you and what you committed to" />
+            figure="Hold one" line={`${assistantName} reviews the month with you and what you committed to`} />
         </div>
       </section>
 
@@ -234,7 +236,7 @@ function DashboardContent() {
               <li key={t.id}>
                 <span className={`home-task-priority home-task-${t.priority || 'medium'}`} aria-hidden="true" />
                 <span className="home-task-title">{t.title}</span>
-                {t.source === 'assistant' && <span className="home-task-chip">Added by Aria</span>}
+                {t.source === 'assistant' && <span className="home-task-chip">Added by {assistantName}</span>}
                 {t.due_at && <span className="home-task-due">
                   {new Date(t.due_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}</span>}
               </li>

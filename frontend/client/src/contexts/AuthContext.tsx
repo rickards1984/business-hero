@@ -1,5 +1,7 @@
 import { createContext, useContext, useEffect, useCallback, useState, type ReactNode } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { supabase } from '@/lib/supabase';
+import { dropOtherUsersSettings } from '@/lib/settingsCache';
 import type { User, Session } from '@supabase/supabase-js';
 
 interface AuthContextType {
@@ -21,6 +23,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isAdmin, setIsAdmin] = useState(false);
   const [loading, setLoading] = useState(true);
   const [adminLoading, setAdminLoading] = useState(true);
+  const queryClient = useQueryClient();
+
+  // MSG-2a: AuthProvider outlives every page, so the cached settings (the assistant's name) are cleared here on
+  // sign-out or a change of user, even when no component reading them is mounted.
+  useEffect(() => {
+    dropOtherUsersSettings(queryClient, user?.id);
+  }, [queryClient, user?.id]);
 
   const checkAdminStatus = async (): Promise<boolean> => {
     setAdminLoading(true);

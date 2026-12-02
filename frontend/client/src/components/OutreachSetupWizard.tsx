@@ -13,6 +13,7 @@ import { ExpandMore } from '@mui/icons-material';
 import { useOutreachOwner } from '@/hooks/useOutreachData';
 import { apiRequest } from '@/lib/queryClient';
 import { outreachError } from '@/hooks/useOutreachData';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 type StepState = 'done' | 'todo' | 'blocked';
 export interface BrandAudience { id: string; description: string; segments?: string[]; regions?: string[]; sources?: string[]; approved: boolean; campaign: null | { id: string; name: string; mailbox_id: string; approved: boolean; other_inbox: boolean; ready: boolean } }
@@ -30,10 +31,15 @@ export const STEPS: { key: string; label: string; optional?: boolean }[] = [
   { key: 'mailboxes', label: 'Sending inbox' },
   { key: 'audience', label: "Who it contacts, and why" },
   { key: 'privacy', label: 'Privacy notice' },
-  { key: 'knowledge', label: 'Facts Aria may use', optional: true },
+  { key: 'knowledge', label: 'Facts {assistant} may use', optional: true },
   { key: 'limits', label: 'Daily limits' },
   { key: 'campaign', label: 'The emails for each audience' },
 ];
+
+/** A step's label, with the business's name for its assistant (MSG-2a). */
+export function stepLabel(step: { label: string }, assistantName: string): string {
+  return step.label.replace('{assistant}', assistantName);
+}
 
 const setupPath = (path: string) => `/v1/outreach/setup/${path}`;
 
@@ -63,28 +69,29 @@ function useAccounts(businessId: string) {
 
 // OUT-20 (Mike's click test): say what is happening while a step saves or
 // Aria writes, so a few seconds' wait never looks like nothing happened.
-function doingLabel(method: string, path: string): string {
+function doingLabel(method: string, path: string, assistantName: string): string {
   if (path === 'begin') return 'Getting outreach ready…';
-  if (path.startsWith('brands') && path.includes('/privacy/draft')) return 'Aria is drafting your privacy notice…';
+  if (path.startsWith('brands') && path.includes('/privacy/draft')) return `${assistantName} is drafting your privacy notice…`;
   if (path.includes('/privacy/approve')) return 'Publishing your privacy notice…';
   if (path.startsWith('brands')) return 'Saving your brand…';
   if (path.endsWith('/check')) return "Checking your domain's email settings — this takes a few seconds…";
   if (path.startsWith('mailboxes')) return 'Adding the mailbox…';
-  if (path === 'audience/draft') return 'Aria is drafting why contacting them is fair — about 10 seconds…';
+  if (path === 'audience/draft') return `${assistantName} is drafting why contacting them is fair — about 10 seconds…`;
   if (path.startsWith('audience')) return 'Saving your approval…';
-  if (path === 'campaign') return 'Aria is writing your three emails — usually 10–20 seconds…';
-  if (path.endsWith('/redraft')) return 'Aria is rewriting the emails with your notes…';
+  if (path === 'campaign') return `${assistantName} is writing your three emails — usually 10–20 seconds…`;
+  if (path.endsWith('/redraft')) return `${assistantName} is rewriting the emails with your notes…`;
   if (path === 'finish') return 'Starting outreach…';
   return method === 'GET' ? 'Loading…' : 'Saving…';
 }
 
 function useCall(businessId: string) {
+  const assistantName = useAssistantName();
   const client = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [doing, setDoing] = useState('');
   const [error, setError] = useState('');
   async function call<T = any>(method: string, path: string, body?: unknown): Promise<T | null> {
-    setBusy(true); setError(''); setDoing(doingLabel(method, path));
+    setBusy(true); setError(''); setDoing(doingLabel(method, path, assistantName));
     try {
       const result = await (await apiRequest(method, setupPath(path), body)).json();
       // Refresh only what the change affects (refreshing every outreach view made each step slower).
@@ -150,6 +157,7 @@ function brandSteps(brand: BrandSetup | undefined, knowledge: StepState | undefi
 export default function OutreachSetupWizard({ businessId, adding = false, onClose }: {
   businessId: string; adding?: boolean; onClose?: () => void;
 }) {
+  const assistantName = useAssistantName();
   const status = useSetupStatus(businessId);
   const accounts = useAccounts(businessId);
   const api = useCall(businessId);
@@ -182,7 +190,7 @@ export default function OutreachSetupWizard({ businessId, adding = false, onClos
         </Stack>
         <Typography color="text.secondary">
           Each brand, product or service you promote gets its own inbox, its own audiences and its own emails.
-          Steps save as you go. Aria drafts the wording; you edit and approve everything. Nothing is sent until you
+          Steps save as you go. {assistantName} drafts the wording; you edit and approve everything. Nothing is sent until you
           approve it.
         </Typography>
         <Working label={api.doing} />
@@ -209,7 +217,7 @@ export default function OutreachSetupWizard({ businessId, adding = false, onClos
                   optional={step.optional ? <Typography variant="caption">Optional, can be done later</Typography> : undefined}
                   onClick={() => { setActive(step.key); if (brand?.ready) setRevisiting(true); }} sx={{ cursor: 'pointer' }}
                 >
-                  {step.label}
+                  {stepLabel(step, assistantName)}
                 </StepLabel>
                 <StepContent>
                   {step.key === 'brand' && <BrandsStep api={api} brands={brands} current={brand}
@@ -233,7 +241,7 @@ export default function OutreachSetupWizard({ businessId, adding = false, onClos
               Start outreach
             </Button>
             <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
-              Starting sends nothing. Aria prepares emails; you approve each one.
+              Starting sends nothing. {assistantName} prepares emails; you approve each one.
             </Typography>
           </Box>
         )}
@@ -253,13 +261,14 @@ function BrandReady({ brand, started, busy, onAnother, onStart, onClose, onRevie
   brand: BrandSetup; started: boolean; busy: boolean; onAnother: () => void; onStart: () => void; onClose?: () => void;
   onReview: () => void;
 }) {
+  const assistantName = useAssistantName();
   const audiences = brand.audiences.filter(a => a.approved && a.campaign?.ready);
   return (
     <Alert severity="success" icon={false} sx={{ '& .MuiAlert-message': { width: '100%' } }}>
       <Stack spacing={1.5}>
         <Typography variant="h6">{brand.name} is ready.</Typography>
         <Typography variant="body2">
-          Aria will look for {audiences.map(a => a.description.toLowerCase()).join('; ') || 'your audiences'} and
+          {assistantName} will look for {audiences.map(a => a.description.toLowerCase()).join('; ') || 'your audiences'} and
           draft {audiences.length === 1 ? `the "${audiences[0].campaign!.name}" emails` : 'the right emails for each'}
           {brand.mailbox_address ? `, sent from ${brand.mailbox_address}` : ''}. You approve every email before it goes.
         </Typography>
@@ -282,6 +291,7 @@ function BrandsStep({ api, brands, current, onSaved, onNext, onChoose }: {
   api: Api; brands: BrandSetup[]; current?: BrandSetup; onSaved: (id: string) => void; onNext: () => void;
   onChoose: (id: string) => void;
 }) {
+  const assistantName = useAssistantName();
   const blank = { name: '', sender: '', profile: {} as BrandProfile };
   const [rows, setRows] = useState([blank]);
   const [editing, setEditing] = useState('');
@@ -297,7 +307,7 @@ function BrandsStep({ api, brands, current, onSaved, onNext, onChoose }: {
         "FitFutures". Most businesses need just one.
       </Typography>
       <Alert severity="info" icon={false}>
-        <strong>The more Aria knows, the better your emails.</strong> Aria writes your outreach from these details:
+        <strong>The more {assistantName} knows, the better your emails.</strong> {assistantName} writes your outreach from these details:
         what you offer, who it's for, why people choose you, how you like to sound and what you'd like them to do.
         A few honest, specific sentences make the difference between an email that gets a reply and one that
         reads like spam. You can change these at any time.
@@ -316,7 +326,7 @@ function BrandsStep({ api, brands, current, onSaved, onNext, onChoose }: {
                 </Button>
               </Stack>
               {!b.profile?.offer && editing !== b.id &&
-                <Typography variant="caption" color="text.secondary">Add what you offer and who it's for, so Aria can write better emails.</Typography>}
+                <Typography variant="caption" color="text.secondary">Add what you offer and who it's for, so {assistantName} can write better emails.</Typography>}
               {editing === b.id && <BrandEditor api={api} brand={b} onDone={() => setEditing('')} />}
             </Paper>
           ))}
@@ -378,11 +388,12 @@ const PROFILE_MAX = 4000;
 const WEBSITE_MAX = 1000;
 
 function ProfileFields({ value, onChange }: { value: BrandProfile; onChange: (v: BrandProfile) => void }) {
+  const assistantName = useAssistantName();
   return (
     <Stack spacing={1}>
-      <Typography variant="subtitle2">Tell Aria about it (recommended)</Typography>
+      <Typography variant="subtitle2">Tell {assistantName} about it (recommended)</Typography>
       <Typography variant="body2" color="text.secondary">
-        The more Aria knows, the better her emails. Up to {PROFILE_MAX.toLocaleString()} characters for each answer
+        The more {assistantName} knows, the better her emails. Up to {PROFILE_MAX.toLocaleString()} characters for each answer
         (roughly 600 words); the counter shows how much room is left.
       </Typography>
       {PROFILE_LABELS.map(([key, label, hint]) => {
@@ -616,6 +627,7 @@ function DnsHelp({ guide }: { guide: Guide }) {
 }
 
 function AudiencesStep({ api, brand }: { api: Api; brand: BrandSetup }) {
+  const assistantName = useAssistantName();
   const [adding, setAdding] = useState(brand.audiences.length === 0);
   const [again, setAgain] = useState<BrandAudience | null>(null);    // OUT-23 Part B: re-approve with Hunter
   return (
@@ -625,7 +637,7 @@ function AudiencesStep({ api, brand }: { api: Api; brand: BrandSetup }) {
         provision email, charities a collaboration email.
       </Typography>
       <Typography variant="body2" color="text.secondary">
-        Be specific: "independent gyms and health clubs in Kent and Essex" works far better than "gyms". Aria uses
+        Be specific: "independent gyms and health clubs in Kent and Essex" works far better than "gyms". {assistantName} uses
         this to find the right organisations and to write to them in their terms.
       </Typography>
       {brand.audiences.map(a => (
@@ -647,6 +659,7 @@ function AudiencesStep({ api, brand }: { api: Api; brand: BrandSetup }) {
 }
 
 function AudienceForm({ api, brand, onApproved, initial }: { api: Api; brand: BrandSetup; onApproved: () => void; initial?: BrandAudience }) {
+  const assistantName = useAssistantName();
   // With `initial`, the same audience (same wording: its campaigns stay linked) re-approved with Hunter.io.
   const [description, setDescription] = useState(initial?.description ?? '');
   const [segments, setSegments] = useState((initial?.segments ?? []).join(', '));
@@ -672,10 +685,10 @@ function AudienceForm({ api, brand, onApproved, initial }: { api: Api; brand: Br
           const out = await api.call<Record<string, string>>('POST', 'audience/draft', { brand_id: brand.id, description, segments: list(segments), regions: list(regions),
             sources: useHunter ? ['public_websites', 'hunter.io'] : ['public_websites'] });
           if (out) setDraft(out);
-        }}>Ask Aria to draft the justification</Button>
+        }}>Ask {assistantName} to draft the justification</Button>
         {draft && (
           <Stack spacing={1.5}>
-            <Alert severity="info">Aria's draft. Edit anything, then approve. This is your record of why contacting these organisations is fair (UK GDPR legitimate interests).</Alert>
+            <Alert severity="info">{assistantName}'s draft. Edit anything, then approve. This is your record of why contacting these organisations is fair (UK GDPR legitimate interests).</Alert>
             {(['purpose', 'necessity', 'balancing_test', 'safeguards'] as const).map(k => (
               <TextField key={k} label={k.replace('_', ' ')} multiline minRows={2} value={draft[k] || ''}
                 onChange={e => setDraft({ ...draft, [k]: e.target.value })} />
@@ -696,16 +709,17 @@ function AudienceForm({ api, brand, onApproved, initial }: { api: Api; brand: Br
 }
 
 function PrivacyStep({ api, brand }: { api: Api; brand: BrandSetup }) {
+  const assistantName = useAssistantName();
   const [text, setText] = useState('');
   const [url, setUrl] = useState('');
   return (
     <Stack spacing={1.5}>
-      <Typography variant="body2">Every {brand.name} email links to a short privacy notice. Aria drafts it; you check and approve it; Business Hero publishes it.</Typography>
+      <Typography variant="body2">Every {brand.name} email links to a short privacy notice. {assistantName} drafts it; you check and approve it; Business Hero publishes it.</Typography>
       {brand.privacy && !text && <Alert severity="success">{brand.name}'s notice is published. You can replace it below.</Alert>}
       <Button variant="outlined" disabled={api.busy} onClick={async () => {
         const out = await api.call<{ text: string }>('POST', `brands/${brand.id}/privacy/draft`);
         if (out) setText(out.text);
-      }}>Ask Aria to draft the notice</Button>
+      }}>Ask {assistantName} to draft the notice</Button>
       <TextField label="Privacy notice" multiline minRows={8} value={text} onChange={e => setText(e.target.value)} />
       <Button variant="contained" disabled={api.busy || !text.trim()} onClick={async () => {
         const out = await api.call<{ url: string }>('POST', `brands/${brand.id}/privacy/approve`, { text });
@@ -717,11 +731,12 @@ function PrivacyStep({ api, brand }: { api: Api; brand: BrandSetup }) {
 }
 
 function KnowledgeStep(_: { brandId: string }) {
+  const assistantName = useAssistantName();
   return (
     <Stack spacing={1}>
       <Typography variant="body2">
-        Facts Aria may quote when someone replies with a question: prices, availability, what you offer. Each has a
-        review date; when it passes, Aria stops using it. You can add these now or later.
+        Facts {assistantName} may quote when someone replies with a question: prices, availability, what you offer. Each has a
+        review date; when it passes, {assistantName} stops using it. You can add these now or later.
       </Typography>
       <Button component={Link} to="/app/outreach/settings" variant="outlined" sx={{ alignSelf: 'flex-start' }}>
         Add facts in Outreach settings
@@ -744,18 +759,19 @@ function LimitsStep() {
 }
 
 function EmailsStep({ api, brand }: { api: Api; brand: BrandSetup }) {
+  const assistantName = useAssistantName();
   const approved = brand.audiences.filter(a => a.approved);
   const [open, setOpen] = useState<string>('');
   if (approved.length === 0) return <Alert severity="info">Approve who {brand.name} contacts first.</Alert>;
   return (
     <Stack spacing={1.5}>
       <Typography variant="body2">
-        Aria drafts three emails for each type of organisation: a first email and two follow-ups. Edit anything, then
+        {assistantName} drafts three emails for each type of organisation: a first email and two follow-ups. Edit anything, then
         approve. Approving sends nothing.
       </Typography>
       {!brand.mailbox_id && <Alert severity="info">Choose {brand.name}'s sending inbox first.</Alert>}
       {!brand.profile?.offer && <Alert severity="info" icon={false}>
-        Tip: Aria writes much better emails when she knows what {brand.name} offers and who it's for. Add those under
+        Tip: {assistantName} writes much better emails when she knows what {brand.name} offers and who it's for. Add those under
         <strong> What you do outreach for → Edit details</strong>, then draft or redraft.
       </Alert>}
       {approved.map(a => (
@@ -770,7 +786,7 @@ function EmailsStep({ api, brand }: { api: Api; brand: BrandSetup }) {
               <Button variant="contained" sx={{ alignSelf: 'flex-start' }} disabled={api.busy || !brand.mailbox_id}
                 onClick={() => api.call('POST', 'campaign', { name: a.description.slice(0, 120), brand_id: brand.id,
                   mailbox_id: brand.mailbox_id, compliance_id: a.id, daily_cap: 5 })}>
-                Ask Aria to draft the emails
+                Ask {assistantName} to draft the emails
               </Button>
             ) : a.campaign.other_inbox ? (
               <Stack spacing={1}>
@@ -841,6 +857,7 @@ export function ChangeSendingMailbox({ businessId }: { businessId: string }) {
 // The three emails, read, edited and approved without leaving the wizard
 // (Codex OUT-15 review 1: setup could not be finished in the app).
 function CampaignTemplates({ campaignId }: { campaignId: string }) {
+  const assistantName = useAssistantName();
   const businessId = useBusinessKey();
   const client = useQueryClient();
   const campaign = useQuery<{ item?: { version: number; sequence_version: number } }>({
@@ -873,7 +890,7 @@ function CampaignTemplates({ campaignId }: { campaignId: string }) {
   return (
     <Stack spacing={1.5}>
       <Alert severity={approved ? 'success' : 'info'}>
-        {approved ? 'Approved. These three emails are ready.' : "Aria's drafts. Edit anything, save, then approve. Approving sends nothing."}
+        {approved ? 'Approved. These three emails are ready.' : `${assistantName}'s drafts. Edit anything, save, then approve. Approving sends nothing.`}
       </Alert>
       {steps.map(step => {
         const value = edits[step.ordinal] || { subject: step.subject, body: step.body };
@@ -889,9 +906,9 @@ function CampaignTemplates({ campaignId }: { campaignId: string }) {
       })}
       <Paper variant="outlined" sx={{ p: 1.5, bgcolor: 'action.hover' }}>
         <Stack spacing={1}>
-          <Typography variant="subtitle2">Work on these with Aria</Typography>
+          <Typography variant="subtitle2">Work on these with {assistantName}</Typography>
           <Typography variant="body2" color="text.secondary">
-            Tell Aria what to change: something to mention, a different angle, shorter, warmer, more direct. She
+            Tell {assistantName} what to change: something to mention, a different angle, shorter, warmer, more direct. She
             rewrites all three emails; you review them here before anything is saved. Go back and forth as often as
             you like.
           </Typography>
@@ -909,8 +926,8 @@ function CampaignTemplates({ campaignId }: { campaignId: string }) {
               } catch (e) { setError(outreachError(e)); } finally { setRewriting(false); }
             }}>Redraft with my notes</Button>
           </Stack>
-          {rewriting && <Working label="Aria is rewriting the emails with your notes… (editing is paused until she's done)" />}
-          {rewritten && <Alert severity="success">Aria's new version is above. Edit anything, then Save wording and approve.</Alert>}
+          {rewriting && <Working label={`${assistantName} is rewriting the emails with your notes… (editing is paused until she's done)`} />}
+          {rewritten && <Alert severity="success">{assistantName}'s new version is above. Edit anything, then Save wording and approve.</Alert>}
         </Stack>
       </Paper>
       {busy && <Working label="Saving your emails…" />}
@@ -1032,6 +1049,7 @@ interface LaunchBrand { brand_id: string; name: string; items: LaunchItem[]; can
 const LAUNCH_HREF: Record<string, string> = { setup: '/app/outreach/settings', settings: '/app/outreach/settings', campaigns: '/app/outreach/campaigns' };
 
 export function LaunchPanel({ businessId }: { businessId: string }) {
+  const assistantName = useAssistantName();
   const client = useQueryClient();
   const api = useCall(businessId);
   const q = useQuery<{ brands: LaunchBrand[] }>({
@@ -1055,7 +1073,7 @@ export function LaunchPanel({ businessId }: { businessId: string }) {
       <Stack spacing={1.5}>
         <Typography variant="h6">Launch</Typography>
         <Typography variant="body2" color="text.secondary">
-          Launch starts Aria's weekday research for a brand. Every email still waits for your approval.
+          Launch starts {assistantName}'s weekday research for a brand. Every email still waits for your approval.
         </Typography>
         {api.error && <Alert severity="error">{api.error}</Alert>}
         {q.data.brands.map(b => <LaunchBrandRow key={b.brand_id} b={b} busy={api.busy} act={act} />)}
@@ -1109,9 +1127,10 @@ export function useResearchStatus(businessId: string) {
 }
 
 export function ResearchSummary({ businessId }: { businessId: string }) {
+  const assistantName = useAssistantName();
   const research = useResearchStatus(businessId);
   if (!research.data?.summary) return null;
-  return <Alert severity="info" icon={false}><strong>Aria:</strong> {research.data.summary}</Alert>;
+  return <Alert severity="info" icon={false}><strong>{assistantName}:</strong> {research.data.summary}</Alert>;
 }
 
 // OUT-23 Part B: the Hunter.io add-on. The key is sent once and never shown again.
@@ -1122,6 +1141,7 @@ interface HunterState { connected: boolean; status: string; last4: string | null
   blocked: Record<string, string>; brands: Record<string, HunterBrandState> }
 
 function HunterPanel({ businessId }: { businessId: string }) {
+  const assistantName = useAssistantName();
   const client = useQueryClient();
   const api = useCall(businessId);
   const [key, setKey] = useState('');
@@ -1142,7 +1162,7 @@ function HunterPanel({ businessId }: { businessId: string }) {
       <Stack spacing={1.25}>
         <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>Hunter.io (optional add-on)</Typography>
         <Typography variant="body2" color="text.secondary">
-          Hunter finds the named decision-makers at the companies Aria finds. Aria keeps only addresses Hunter found
+          Hunter finds the named decision-makers at the companies {assistantName} finds. {assistantName} keeps only addresses Hunter found
           published on a public page, that she sees on that page herself, and that Hunter verifies as valid. You pay
           Hunter directly; each search is one Hunter credit and each verification half a credit.
         </Typography>
@@ -1152,7 +1172,7 @@ function HunterPanel({ businessId }: { businessId: string }) {
             <Typography variant="body2">Connected (key ending {data.last4}){data.plan ? ` · ${data.plan} plan` : ''}{left ? ` · ${left}` : ''}
               {data.as_of ? ` (as of ${new Date(data.as_of).toLocaleString('en-GB')})` : ''}.</Typography>
             {Object.keys(data.blocked || {}).some(k => new Date(data.blocked[k]) > new Date()) &&
-              <Alert severity="warning">Hunter's credits for this month are used. Aria carries on with web research until they reset.</Alert>}
+              <Alert severity="warning">Hunter's credits for this month are used. {assistantName} carries on with web research until they reset.</Alert>}
             <Button variant="text" color="error" sx={{ alignSelf: 'flex-start' }} disabled={api.busy}
               onClick={async () => { if (await api.call('POST', 'hunter/disconnect')) refresh(); }}>Disconnect Hunter</Button>
           </Stack>
@@ -1213,6 +1233,7 @@ function HunterBrandRow({ businessId, brandId, brand, onChange }: { businessId: 
 }
 
 export function ResearchPanel({ businessId }: { businessId: string }) {
+  const assistantName = useAssistantName();
   const research = useResearchStatus(businessId);
   const data = research.data;
   if (!data) return null;
@@ -1221,7 +1242,7 @@ export function ResearchPanel({ businessId }: { businessId: string }) {
       <Stack spacing={1.5}>
         <Typography variant="h6">Research</Typography>
         <Typography variant="body2">
-          Each weekday morning Aria looks for as many new contacts as each brand's inbox can email that day (up to
+          Each weekday morning {assistantName} looks for as many new contacts as each brand's inbox can email that day (up to
           {data.daily_target_per_brand}, mostly named decision-makers), and checks every one before it's kept: the email is on their website, the
           domain receives mail, the company is registered at Companies House, and they haven't been contacted or opted out.
         </Typography>
@@ -1309,6 +1330,7 @@ function BrandBilling({ businessId, brandId, brandName }: { businessId: string; 
 // OUT-19 C: one monthly figure for what outreach may charge beyond the plan.
 interface BudgetStatus { budget_pence: number | null; committed_pence: number; suggested_pence: number }
 function OutreachBudget({ businessId }: { businessId: string }) {
+  const assistantName = useAssistantName();
   const client = useQueryClient();
   const api = useCall(businessId);
   const q = useQuery<BudgetStatus>({ queryKey: ['outreach-budget', businessId], retry: false, staleTime: 30000,
@@ -1333,7 +1355,7 @@ function OutreachBudget({ businessId }: { businessId: string }) {
         </Typography>
         <Typography variant="body2">{b.budget_pence === null ? 'No budget set yet.' : <>Your budget: <strong>{pounds(b.budget_pence)}</strong> a month.</>}</Typography>
         <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
-          <Button variant="outlined" disabled={api.busy} onClick={() => save(b.suggested_pence)}>Use Aria's suggestion: {pounds(b.suggested_pence)}</Button>
+          <Button variant="outlined" disabled={api.busy} onClick={() => save(b.suggested_pence)}>Use {assistantName}'s suggestion: {pounds(b.suggested_pence)}</Button>
           <TextField size="small" label="Or your own (£)" type="number" value={value} onChange={e => setValue(e.target.value)} sx={{ width: 160 }} />
           <Button disabled={api.busy || !value} onClick={() => save(Math.round(Number(value) * 100))}>Save</Button>
         </Stack>
@@ -1361,6 +1383,7 @@ function ProspectBank({ bank, several }: { bank: AudienceBank; several: boolean 
 }
 
 function BrandResearchCard({ businessId, brand, minCap }: { businessId: string; brand: BrandResearch; minCap: number }) {
+  const assistantName = useAssistantName();
   const client = useQueryClient();
   const api = useCall(businessId);
   const [budget, setBudget] = useState('');
@@ -1386,7 +1409,7 @@ function BrandResearchCard({ businessId, brand, minCap }: { businessId: string; 
         {(brand.bank ?? []).map(a => <ProspectBank key={a.audience_hash} bank={a} several={(brand.bank ?? []).length > 1} />)}
         <BrandBilling businessId={businessId} brandId={brand.brand_id} brandName={brand.name} />
         <FormControlLabel control={<Checkbox checked={brand.enabled} disabled={api.busy}
-          onChange={(_, v) => save('research', { enabled: v })} />} label={`Aria researches new contacts for ${brand.name} each weekday`} />
+          onChange={(_, v) => save('research', { enabled: v })} />} label={`${assistantName} researches new contacts for ${brand.name} each weekday`} />
         <Typography variant="body2">This month: {pounds(brand.spent_pence)} of {pounds(brand.monthly_cap_pence)}. Research for {brand.name} pauses when its budget is reached.</Typography>
         <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
           <TextField size="small" type="number" label="Monthly budget (£)" value={budget} inputProps={{ min }}
@@ -1395,9 +1418,9 @@ function BrandResearchCard({ businessId, brand, minCap }: { businessId: string; 
           <Button variant="outlined" disabled={api.busy || budget === '' || Number(budget) < min || Number(budget) > 1000}
             onClick={async () => { if (await save('research', { monthly_cap_pence: Math.round(Number(budget) * 100) })) setBudget(''); }}>Save budget</Button>
         </Stack>
-        <Typography variant="subtitle2">What Aria has learned for {brand.name}</Typography>
+        <Typography variant="subtitle2">What {assistantName} has learned for {brand.name}</Typography>
         <Typography variant="body2" color="text.secondary">
-          Aria learns from this brand's own results: which sectors, areas and roles reply. Add your own notes too, one per line.
+          {assistantName} learns from this brand's own results: which sectors, areas and roles reply. Add your own notes too, one per line.
         </Typography>
         <TextField multiline minRows={3} value={notes ?? brand.lessons.join('\n')} onChange={e => setNotes(e.target.value)}
           placeholder="e.g. Independent studios reply far more than chains." />
@@ -1416,6 +1439,7 @@ function BrandResearchCard({ businessId, brand, minCap }: { businessId: string; 
 interface AutopilotState { enabled: boolean; valid: boolean; reason?: string | null; manual_accepted: number; needed: number; granted_at?: string | null }
 
 export function AutopilotSwitch({ businessId, campaign }: { businessId: string; campaign: { id: string; version: number; sequence_version: number } }) {
+  const assistantName = useAssistantName();
   const client = useQueryClient();
   const api = useCall(businessId);
   const [confirming, setConfirming] = useState(false);
@@ -1437,12 +1461,12 @@ export function AutopilotSwitch({ businessId, campaign }: { businessId: string; 
         {s.needed > 0 ? (
           <Typography variant="body2">
             Approve this campaign's first emails yourself to build trust: {s.manual_accepted} of 5 done, {s.needed} to go.
-            Then you can let Aria send them for you.
+            Then you can let {assistantName} send them for you.
           </Typography>
         ) : s.enabled ? (
           <>
             <Typography variant="body2">
-              Aria sends this campaign's approved emails for you: one at a time, spread through the day, weekdays 9–5,
+              {assistantName} sends this campaign's approved emails for you: one at a time, spread through the day, weekdays 9–5,
               within your limits. Answers to replies still wait for you.
             </Typography>
             {!s.valid && s.reason && <Alert severity="warning">{s.reason}</Alert>}
@@ -1454,7 +1478,7 @@ export function AutopilotSwitch({ businessId, campaign }: { businessId: string; 
         ) : confirming ? (
           <>
             <Alert severity="info">
-              Aria will send this campaign's emails without asking each time: only the wording you approved, from this
+              {assistantName} will send this campaign's emails without asking each time: only the wording you approved, from this
               campaign's mailbox, within its caps and warm-up, weekdays 9–5. Every opt-out, reply check and pause still
               applies. Changing the wording or sender turns it off until you switch it on again.
             </Alert>
@@ -1463,13 +1487,13 @@ export function AutopilotSwitch({ businessId, campaign }: { businessId: string; 
                 if (await api.call('POST', `autopilot/${campaign.id}`, { version: campaign.version, sequence_version: campaign.sequence_version })) {
                   setConfirming(false); refresh();
                 }
-              }}>Yes, let Aria send them</Button>
+              }}>Yes, let {assistantName} send them</Button>
               <Button onClick={() => setConfirming(false)}>Cancel</Button>
             </Stack>
           </>
         ) : (
           <Button variant="contained" sx={{ alignSelf: 'flex-start' }} onClick={() => setConfirming(true)}>
-            Let Aria send this campaign's emails automatically
+            Let {assistantName} send this campaign's emails automatically
           </Button>
         )}
         {api.error && <Alert severity="error">{api.error}</Alert>}

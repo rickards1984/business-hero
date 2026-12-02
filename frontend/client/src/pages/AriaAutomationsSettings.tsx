@@ -4,6 +4,8 @@ import {
   TextField, Typography,
 } from '@mui/material';
 import { apiRequest } from '@/lib/queryClient';
+import { AssistantNameField } from '@/components/AssistantNameField';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 /**
  * AUTO-1 — what Aria may do on her own (North Star P4: autonomy is earned one
@@ -27,6 +29,7 @@ interface ChaseSettings {
 const hour = (h: number) => `${String(h).padStart(2, '0')}:00`;
 
 export default function AriaAutomationsSettings() {
+  const assistantName = useAssistantName();
   const [s, setS] = useState<ChaseSettings | null>(null);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
@@ -53,7 +56,12 @@ export default function AriaAutomationsSettings() {
   };
 
   if (!s) {
-    return message ? <Alert severity="error">{message.text}</Alert> : null;
+    return (
+      <Box sx={{ maxWidth: 760, mx: 'auto' }}>
+        <AssistantNameField />
+        {message && <Alert severity="error">{message.text}</Alert>}
+      </Box>
+    );
   }
 
   const num = (key: keyof ChaseSettings, label: string, min: number, max: number, help: string) => (
@@ -64,9 +72,10 @@ export default function AriaAutomationsSettings() {
 
   return (
     <Box sx={{ maxWidth: 760, mx: 'auto' }}>
-      <Typography variant="h1" sx={{ mb: 1 }}>What Aria can do on her own</Typography>
+      <AssistantNameField />
+      <Typography variant="h1" sx={{ mb: 1 }}>What {assistantName} can do on her own</Typography>
       <Typography variant="body1" color="text.secondary" sx={{ mb: 3 }}>
-        Aria normally drafts and waits for your tap. Here you can let her handle routine jobs
+        {assistantName} normally drafts and waits for your tap. Here you can let her handle routine jobs
         herself, within the rules you set. Everything she does is listed on your home page, and
         you can switch it off at any time.
       </Typography>
@@ -79,7 +88,7 @@ export default function AriaAutomationsSettings() {
               <Box>
                 <Typography variant="h3">Chase overdue invoices</Typography>
                 <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, maxWidth: 520 }}>
-                  Aria sends your chase templates from your email, signed as your AI assistant,
+                  {assistantName} sends your chase templates from your email, signed as your AI assistant,
                   when an invoice is overdue. The final stage is always sent to you as a card to
                   approve.
                 </Typography>

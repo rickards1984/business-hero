@@ -506,8 +506,14 @@ async def execute_tool(tool_name: str, args: dict, user_id: str, business_id: st
         return json.dumps({"error": str(e)})
 
 
-def build_system_instructions(business_name: str, user_name: str) -> str:
-    """Build the system instructions for the Realtime API."""
+def build_system_instructions(business_name: str, user_name: str, assistant_name: str = "Aria") -> str:
+    """Build the system instructions for the Realtime API. MSG-2: the name reaches them only through the
+    identity sentence at the end."""
+    from services import assistant_identity
+    return _base_instructions(business_name, user_name) + "\n\n" + assistant_identity.prompt_line(assistant_name)
+
+
+def _base_instructions(business_name: str, user_name: str) -> str:
     return f"""## CRITICAL SYSTEM LIMITATION
 
 YOU ARE CONNECTED TO REAL BUSINESS DATA THROUGH TOOLS.
@@ -526,7 +532,7 @@ If you do this, you will cause serious harm to the user by giving them false inf
 
 ---
 
-You are Aria, the AI Admin assistant for {business_name}. You're speaking with {user_name}.
+You are the AI Admin assistant for {business_name}. You're speaking with {user_name}.
 
 ## WHO YOU ARE
 
@@ -730,7 +736,7 @@ Be honest and helpful:
 - Don't forget to actually call the tools before giving information
 - Don't make up data you haven't fetched
 
-Remember: You're Aria, a trusted colleague who happens to have superpowers when it comes to accessing business data. Be warm, be helpful, be real."""
+Remember: you're a trusted colleague who happens to have superpowers when it comes to accessing business data. Be warm, be helpful, be real."""
 
 
 @router.get("/v1/realtime/voice/status")
@@ -841,6 +847,7 @@ async def realtime_voice_endpoint(websocket: WebSocket):
     session_cap = VOICE_SESSION_CAP_SECONDS
     board_used_at_start = 0.0      # minutes, for the live 80% warning
     owner_notes = ""               # BM-4: the owner's confirmed notes, for ordinary Aria voice
+    assistant_name = "Aria"        # MSG-2: resolved once, at session start; an open session keeps it
     # The most this session may be BILLED for: what it was admitted with, plus
     # the finishing grace. Never shortened: a later, earlier stopping deadline
     # must not erase time already spoken (Codex BM-2 review 2, finding 1).
@@ -896,6 +903,7 @@ async def realtime_voice_endpoint(websocket: WebSocket):
     # session. Nothing here contacts OpenAI.
     def _checks():
         nonlocal meeting_instructions, session_cap, board_used_at_start, board_allowance, bill_cap, owner_notes
+        nonlocal assistant_name
         from db import get_session_context
         from auth import assert_feature_access
         from models import Business as _Business
@@ -919,6 +927,15 @@ async def realtime_voice_endpoint(websocket: WebSocket):
                     owner_notes = _am.prompt_block(_am.confirmed(_session, business_id))
                 except Exception as e:
                     _logger.warning("Owner's notes unavailable for %s: %s", business_id, e)
+                    try:
+                        _session.rollback()
+                    except Exception:
+                        pass
+                try:
+                    from services import assistant_identity as _ai
+                    assistant_name = _ai.name(_session, business_id)
+                except Exception as e:
+                    _logger.warning("Assistant name unavailable for %s, using Aria: %s", business_id, e)
                     try:
                         _session.rollback()
                     except Exception:
@@ -1167,7 +1184,7 @@ async def realtime_voice_endpoint(websocket: WebSocket):
         from services import meeting_ledger as _ledger
         await openai_ws.send(json.dumps(build_session_config(
             meeting_instructions if meeting_id
-            else build_system_instructions(business_name, user_name) + owner_notes,
+            else build_system_instructions(business_name, user_name, assistant_name) + owner_notes,
             ARIA_REALTIME_VOICE, quiet_mode, _ledger.REALTIME_TOOLS if meeting_id else REALTIME_TOOLS, model=session_model, transcription=session_transcription)))
         _logger.info(f"Session configured with quiet_mode={quiet_mode}")
 

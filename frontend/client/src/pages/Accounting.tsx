@@ -79,6 +79,7 @@ import { config } from '@/config/env';
 import { supabase } from '@/lib/supabase';
 import ProviderSelector from '@/components/ProviderSelector';
 import { softSurfaceStrong } from '@/lib/surfaces';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 // ============== Types ==============
 
@@ -180,6 +181,7 @@ function getAccountingCache() {
 }
 
 const Accounting: React.FC<AccountingProps> = ({ embedded = false }) => {
+  const assistantName = useAssistantName();
   const navigate = useNavigate();
   const [activeTab, setActiveTab] = useState(0);
   const _cached = getAccountingCache();
@@ -1369,7 +1371,7 @@ const Accounting: React.FC<AccountingProps> = ({ embedded = false }) => {
                   },
                 }}
               >
-                {aiInsights.loading ? 'Analyzing...' : 'Get AI Insights from Aria'}
+                {aiInsights.loading ? 'Analyzing...' : `Get AI Insights from ${assistantName}`}
               </Button>
             </Box>
 
@@ -1389,7 +1391,7 @@ const Accounting: React.FC<AccountingProps> = ({ embedded = false }) => {
                 {aiInsights.loading && (
                   <Box sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
                     <CircularProgress size={24} />
-                    <Typography>Aria is analyzing your finances...</Typography>
+                    <Typography>{assistantName} is analyzing your finances...</Typography>
                   </Box>
                 )}
                 
@@ -1411,7 +1413,7 @@ const Accounting: React.FC<AccountingProps> = ({ embedded = false }) => {
                         sx={{ width: 48, height: 48, borderRadius: '50%', border: '2px solid #6366f1' }}
                       />
                       <Box>
-                        <Typography variant="h6" fontWeight={600}>Aria's Financial Insights</Typography>
+                        <Typography variant="h6" fontWeight={600}>{assistantName}'s Financial Insights</Typography>
                         <Typography variant="body2" color="text.secondary">
                           Analysis for {summary?.period?.label || period}
                         </Typography>

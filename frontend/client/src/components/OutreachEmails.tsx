@@ -8,6 +8,7 @@ import { apiRequest } from '@/lib/queryClient';
 import { outreachError, useOutreachData, useRefreshOutreach } from '@/hooks/useOutreachData';
 import { changed, Draft, DraftEmail, edit, payload, Problem, problems, stale, startDraft } from '@/lib/outreachEmailDraft';
 import { useShellMobile } from '@/hooks/useShellMobile';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 // OUT-28a (Mike, 18 Nov 2026): edit an outreach email at any time, in plain
 // words. "Save and use from now on" saves AND approves (Mike's decision); the
@@ -36,6 +37,7 @@ export function resultsLine(r: EmailResult): string {
 }
 
 export default function OutreachEmails({ businessId, owner, onSettings }: { businessId: string; owner: boolean; onSettings: (id: string) => void }) {
+  const assistantName = useAssistantName();
   const campaigns = useOutreachData(businessId, 'campaigns?limit=50');
   const brands = useOutreachData(businessId, 'brands?limit=50');
   const items = (campaigns.data?.items || []) as Campaign[];
@@ -43,7 +45,7 @@ export default function OutreachEmails({ businessId, owner, onSettings }: { busi
   useEffect(() => { if (!selected && items.length) setSelected(items[0].id); }, [items, selected]);
   if (campaigns.isLoading) return <Typography>Loading your emails…</Typography>;
   if (campaigns.isError) return <Alert severity="warning">{outreachError(campaigns.error)} <Button onClick={() => campaigns.refetch()}>Try again</Button></Alert>;
-  if (!items.length) return <Paper variant="outlined" sx={{ p: 3 }}><Typography>No campaigns yet. Finish setting up outreach on the Home tab and Aria will draft your first three emails.</Typography></Paper>;
+  if (!items.length) return <Paper variant="outlined" sx={{ p: 3 }}><Typography>No campaigns yet. Finish setting up outreach on the Home tab and {assistantName} will draft your first three emails.</Typography></Paper>;
   const brandName = (id: string) => brands.data?.items?.find(b => b.id === id)?.name || '';
   return (
     <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 3, alignItems: 'flex-start' }}>
@@ -74,6 +76,7 @@ export default function OutreachEmails({ businessId, owner, onSettings }: { busi
 }
 
 function CampaignEmailsPanel({ businessId, campaignId, owner, onSettings }: { businessId: string; campaignId: string; owner: boolean; onSettings: () => void }) {
+  const assistantName = useAssistantName();
   const q = useOutreachData(businessId, `campaigns/${campaignId}/emails`);
   const data = q.data as unknown as CampaignEmails | undefined;
   const refresh = useRefreshOutreach(businessId);
@@ -113,9 +116,9 @@ function CampaignEmailsPanel({ businessId, campaignId, owner, onSettings }: { bu
       }
       const people = out.moved === 1 ? '1 person' : `${out.moved} people`;
       setNotice(
-        (out.moved ? `Saved. ${people} already in this campaign will get the new wording from their next email; Aria is preparing any that are due now, so their cards appear in a moment.` : 'Saved. Everyone you email from now on gets the new wording.')
-        + (out.automatic === 'off' ? ' Automatic sending for this campaign is off: switch it back on in Campaign settings if you want Aria to carry on by herself.' : '')
-        + (out.automatic === 'on' ? ' Aria carries on sending it for you.' : ''));
+        (out.moved ? `Saved. ${people} already in this campaign will get the new wording from their next email; ${assistantName} is preparing any that are due now, so their cards appear in a moment.` : 'Saved. Everyone you email from now on gets the new wording.')
+        + (out.automatic === 'off' ? ` Automatic sending for this campaign is off: switch it back on in Campaign settings if you want ${assistantName} to carry on by herself.` : '')
+        + (out.automatic === 'on' ? ` ${assistantName} carries on sending it for you.` : ''));
     } catch (e) { setError(outreachError(e)); } finally { setBusy(false); }
   }
 
@@ -207,6 +210,7 @@ function EmailCard({ email, owner, busy, pending, problem, shown, onEdit }: { em
 }
 
 function EmailEditor({ campaignId, draft, email, value, busy, onChange, onDone }: { campaignId: string; draft: Draft; email: CampaignEmail; value: DraftEmail; busy: boolean; onChange: (change: { subject?: string; body?: string }) => void; onDone: () => void }) {
+  const assistantName = useAssistantName();
   const mobile = useShellMobile();
   const [asking, setAsking] = useState(false), [notes, setNotes] = useState(''), [thinking, setThinking] = useState(false);
   const [suggestion, setSuggestion] = useState<{ subject: string; body: string } | null>(null), [error, setError] = useState('');
@@ -233,18 +237,18 @@ function EmailEditor({ campaignId, draft, email, value, busy, onChange, onDone }
         {problem?.kind === 'curly' && <Alert severity="warning">Emails are sent exactly as written, so curly brackets {'{ }'} can't be used. Write the words out instead.</Alert>}
         {error && <Alert severity="error">{error}</Alert>}
         <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap justifyContent="flex-end">
-          <Button variant="outlined" onClick={() => setAsking(true)} disabled={busy}>Ask Aria to improve it</Button>
+          <Button variant="outlined" onClick={() => setAsking(true)} disabled={busy}>Ask {assistantName} to improve it</Button>
           <Button variant="contained" onClick={onDone} disabled={busy}>Done with this email</Button>
         </Stack>
       </Stack>
       <Dialog open={asking} onClose={() => !thinking && setAsking(false)} fullScreen={mobile} fullWidth maxWidth="sm">
-        <DialogTitle>Ask Aria to improve email {email.ordinal + 1}</DialogTitle>
+        <DialogTitle>Ask {assistantName} to improve email {email.ordinal + 1}</DialogTitle>
         <DialogContent>
           <Stack spacing={2} sx={{ pt: 1 }}>
-            <Typography variant="body2">Tell Aria what you'd like: shorter, warmer, more direct, something to mention. Nothing is saved until you use her version and press Save.</Typography>
+            <Typography variant="body2">Tell {assistantName} what you'd like: shorter, warmer, more direct, something to mention. Nothing is saved until you use her version and press Save.</Typography>
             <TextField multiline minRows={2} value={notes} onChange={e => setNotes(e.target.value)} disabled={thinking}
               placeholder="e.g. Make it shorter and mention our free trial week." />
-            {thinking && <Stack direction="row" spacing={1} alignItems="center"><CircularProgress size={18} /><Typography variant="body2">Aria is rewriting it…</Typography></Stack>}
+            {thinking && <Stack direction="row" spacing={1} alignItems="center"><CircularProgress size={18} /><Typography variant="body2">{assistantName} is rewriting it…</Typography></Stack>}
             {suggestion && (
               <Paper variant="outlined" sx={{ p: 2, bgcolor: 'action.hover' }}>
                 <Typography sx={{ fontWeight: 700, color: 'text.primary' }}>{suggestion.subject}</Typography>
@@ -255,7 +259,7 @@ function EmailEditor({ campaignId, draft, email, value, busy, onChange, onDone }
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setAsking(false)} disabled={thinking}>Close</Button>
-          <Button variant="outlined" onClick={askAria} disabled={thinking}>{suggestion ? 'Try again' : 'Ask Aria'}</Button>
+          <Button variant="outlined" onClick={askAria} disabled={thinking}>{suggestion ? 'Try again' : `Ask ${assistantName}`}</Button>
           {suggestion && <Button variant="contained" onClick={() => { onChange({ subject: suggestion.subject, body: suggestion.body }); setAsking(false); setSuggestion(null); }}>Use this version</Button>}
         </DialogActions>
       </Dialog>

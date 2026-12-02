@@ -460,6 +460,15 @@ You can help price up jobs and check on quotes. You cannot save or send quotes y
 
 IMPORTANT: The user is in voice conversation mode. Keep responses extra concise and conversational. No formatting, no lists, just natural speech that sounds good when spoken aloud. Short sentences. Get to the point quickly."""
 
+    # MSG-2: the one identity sentence, after every rule and before the owner's own notes.
+    from services import assistant_identity
+    try:
+        assistant_name = assistant_identity.name(None, business.id)
+    except Exception as e:                 # a failed lookup never stops a chat turn: the default name is used
+        logger.warning("Assistant name unavailable for %s, using %s: %s", business.id, assistant_identity.DEFAULT, e)
+        assistant_name = assistant_identity.DEFAULT
+    base_prompt += "\n\n" + assistant_identity.prompt_line(assistant_name)
+
     return base_prompt + _owner_notes(business.id)   # BM-4: what the owner has told Aria
 
 

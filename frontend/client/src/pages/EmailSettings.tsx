@@ -31,6 +31,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/lib/supabase';
 import { apiRequest } from '@/lib/queryClient';
 import { config } from '@/config/env';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 interface EmailConnection {
   id: string;
@@ -70,6 +71,7 @@ interface OAuthAccount {
 }
 
 export default function EmailSettings() {
+  const assistantName = useAssistantName();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { user, loading: authLoading } = useAuth();
@@ -373,7 +375,7 @@ export default function EmailSettings() {
       }
       const result = await response.json().catch(() => ({}));
       setSuccessMessage(result.needs_default
-        ? 'Email account disconnected. Choose which mailbox is the default: Aria won\'t chase invoices until you do.'
+        ? `Email account disconnected. Choose which mailbox is the default: ${assistantName} won't chase invoices until you do.`
         : 'Email account disconnected');
       setDisconnectOpen(false);
       setAccountToDisconnect(null);
@@ -487,7 +489,7 @@ export default function EmailSettings() {
         <Typography variant="h6" gutterBottom>Connected Accounts</Typography>
         {needsDefault && (
           <Alert severity="warning" sx={{ mb: 2 }}>
-            Choose which mailbox is the default. Aria sends invoice chases and general email from it,
+            Choose which mailbox is the default. {assistantName} sends invoice chases and general email from it,
             and won't chase invoices until one is chosen.
           </Alert>
         )}

@@ -2989,6 +2989,11 @@ def _get_business_overview(engine, business_id: str, args: dict, timezone: str =
 
     overview["briefing_generated_at"] = datetime.utcnow().isoformat()
 
+    from sqlmodel import Session as _Session
+    from services import assistant_identity
+    with _Session(engine) as session:                 # MSG-2: this business's own name, read through the tool layer
+        overview["assistant_name"] = assistant_identity.name(session, business_id)
+
     return overview
 
 

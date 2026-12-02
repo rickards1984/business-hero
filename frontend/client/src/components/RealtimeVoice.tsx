@@ -17,6 +17,7 @@ import {
 import { supabase } from '@/lib/supabase';
 import ApprovalCard, { Proposal } from '@/components/ApprovalCard';
 import { config } from '@/config/env';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 interface RealtimeVoiceProps {
   onTranscript?: (text: string, isUser: boolean) => void;
@@ -43,6 +44,7 @@ const FLUSH_TIMEOUT_MS = 8000;
 
 export const RealtimeVoice = React.forwardRef<RealtimeVoiceHandle, RealtimeVoiceProps>((
   { onTranscript, onClose, meetingId, onSessionEnd, onVoiceMinutes }, ref) => {
+  const assistantName = useAssistantName();
   const [isConnected, setIsConnected] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
@@ -202,7 +204,7 @@ export const RealtimeVoice = React.forwardRef<RealtimeVoiceHandle, RealtimeVoice
         break;
         
       case 'response.output_audio.delta':
-        setStatus('Aria is speaking...');
+        setStatus(`${assistantName} is speaking...`);
         // Decode base64 audio and queue for playback
         const audioData = Uint8Array.from(atob(data.delta), c => c.charCodeAt(0));
         audioQueueRef.current.push(audioData.buffer);
@@ -253,7 +255,7 @@ export const RealtimeVoice = React.forwardRef<RealtimeVoiceHandle, RealtimeVoice
     }
     endReasonRef.current = null;  // a new chat starts with no end reason
     setConnecting(true);
-    setStatus('Connecting to Aria…');
+    setStatus(`Connecting to ${assistantName}…`);
     clearProgress();
     progressTimersRef.current = [
       window.setTimeout(() => setStatus('Checking your account…'), 2500),
@@ -307,9 +309,9 @@ export const RealtimeVoice = React.forwardRef<RealtimeVoiceHandle, RealtimeVoice
         // 4003 = refused before connecting (plan, voice minutes used up, or
         // usage couldn't be checked); the server's reason says which.
         setStatus(endReasonRef.current ? endReasonRef.current : event.code === 4010
-          ? 'Voice chat is being upgraded. Please type to Aria instead.'
+          ? `Voice chat is being upgraded. Please type to ${assistantName} instead.`
           : event.code === 4003 && event.reason
-            ? `${event.reason}. You can still type to Aria.`
+            ? `${event.reason}. You can still type to ${assistantName}.`
             : 'Disconnected');
         stopAudioCapture();
         onSessionEnd?.(endReasonRef.current
@@ -495,7 +497,7 @@ export const RealtimeVoice = React.forwardRef<RealtimeVoiceHandle, RealtimeVoice
             src="/aria-avatar-160.webp"
             srcSet="/aria-avatar-160.webp 160w, /aria-avatar-320.webp 320w, /aria-avatar-640.jpg 640w"
             sizes="180px"
-            alt="Aria" 
+            alt={`${assistantName}`} 
             style={{ width: '100%', height: '100%', objectFit: 'cover' }}
           />
         </Box>
@@ -532,8 +534,8 @@ export const RealtimeVoice = React.forwardRef<RealtimeVoiceHandle, RealtimeVoice
         }}
       >
         {isConnected 
-          ? (isMuted ? 'Muted' : isSpeaking ? 'Aria is speaking...' : isListening ? 'Listening...' : 'Ready')
-          : 'Aria'
+          ? (isMuted ? 'Muted' : isSpeaking ? `${assistantName} is speaking...` : isListening ? 'Listening...' : 'Ready')
+          : `${assistantName}`
         }
       </Typography>
       
@@ -565,7 +567,7 @@ export const RealtimeVoice = React.forwardRef<RealtimeVoiceHandle, RealtimeVoice
         <IconButton
           onClick={startSession}
           disabled={connecting}
-          aria-label={connecting ? 'Connecting to Aria' : 'Start talking to Aria'}
+          aria-label={connecting ? `Connecting to ${assistantName}` : `Start talking to ${assistantName}`}
           sx={{
             width: 80,
             height: 80,
@@ -670,14 +672,14 @@ export const RealtimeVoice = React.forwardRef<RealtimeVoiceHandle, RealtimeVoice
       {/* Mute indicator text */}
       {isConnected && isMuted && (
         <Typography variant="caption" color="error" sx={{ mt: 1 }}>
-          Microphone muted - Aria can't hear you
+          Microphone muted - {assistantName} can't hear you
         </Typography>
       )}
       
       {/* Instructions when not connected */}
       {!isConnected && (
         <Typography variant="body2" color="text.secondary" sx={{ textAlign: 'center', maxWidth: 300 }}>
-          Tap the microphone to start talking with Aria. She'll respond naturally when you pause.
+          Tap the microphone to start talking with {assistantName}. She'll respond naturally when you pause.
         </Typography>
       )}
       

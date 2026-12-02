@@ -67,6 +67,16 @@ else
     bad "tsc --noEmit"
   fi
 
+  # MSG-2a: Vitest is mandatory (fail closed). It runs through the installed binary, never depending on how
+  # package.json is formatted; a missing binary or zero test files is a failure, not a skip.
+  if [ ! -x "$FE/node_modules/.bin/vitest" ]; then
+    bad "vitest is not installed — run: (cd $FE && npm install)"
+  elif (cd "$FE" && npx --no-install vitest run --passWithNoTests=false) 2>&1 | tail -25 | sed 's/^/        /'; then
+    ok "vitest"
+  else
+    bad "vitest"
+  fi
+
   if (cd "$FE" && [ -f package.json ] && grep -q '"lint"' package.json); then
     if (cd "$FE" && npm run --silent lint) 2>&1 | sed 's/^/        /'; then
       ok "eslint"

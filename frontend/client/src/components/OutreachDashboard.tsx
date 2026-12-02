@@ -8,6 +8,7 @@ import {
 import { apiRequest } from '@/lib/queryClient';
 import { pastWithholdAt, useClockTick } from '@/lib/outreachWithhold';
 import { OUTREACH_REFRESH_MS } from '@/hooks/useOutreachData';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 // OUT-14 (Mike, 30 Oct 2026): the approved dashboard. Brand switcher, Aria's
 // summary, Needs you, the pipeline, results for a period and (owner only)
@@ -45,6 +46,7 @@ const pounds = (p: number) => `£${(p / 100).toFixed(2)}`;
 const rate = (r: number | null) => (r === null ? 'unavailable' : `${(r * 100).toFixed(1)}%`);
 
 export default function OutreachDashboard({ businessId, owner }: { businessId: string; owner: boolean }) {
+  const assistantName = useAssistantName();
   const navigate = useNavigate();
   const [brand, setBrand] = useState('all');
   const [period, setPeriod] = useState<Period>('week');
@@ -70,8 +72,8 @@ export default function OutreachDashboard({ businessId, owner }: { businessId: s
 
       <Paper variant="outlined" sx={{ p: 2 }}>
         <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} alignItems={{ sm: 'center' }} justifyContent="space-between">
-          <Typography><strong>Aria:</strong> {d.summary}</Typography>
-          <Button variant="outlined" sx={{ minHeight: 44, flexShrink: 0 }} onClick={askAria}>Ask Aria</Button>
+          <Typography><strong>{assistantName}:</strong> {d.summary}</Typography>
+          <Button variant="outlined" sx={{ minHeight: 44, flexShrink: 0 }} onClick={askAria}>Ask {assistantName}</Button>
         </Stack>
         <Typography variant="caption" color="text.secondary">Updated {new Date(d.as_of).toLocaleString('en-GB')}</Typography>
       </Paper>

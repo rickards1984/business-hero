@@ -12,6 +12,7 @@ import ApprovalCard, { Proposal } from '@/components/ApprovalCard';
 import OutreachReplyCard from '@/components/OutreachReplyCard';
 import ReplyCeilingBanner from '@/components/ReplyCeilingBanner';
 import OutreachSetupWizard, { AutopilotSwitch, LaunchPanel, ChangeSendingMailbox, CopyCampaign, OutreachMailboxes, ResearchPanel, ResearchSummary, useSetupStatus } from '@/components/OutreachSetupWizard';
+import { useAssistantName } from '@/hooks/useAssistantName';
 const sections = ['overview', 'prospects', 'campaigns', 'replies', 'suppression', 'settings'];
 // OUT-28a: plain names; the paths stay as they were so existing links still work.
 const LABELS: Record<string, string> = { overview: 'Home', prospects: 'Prospects', campaigns: 'Emails', replies: 'Replies', suppression: 'Opt-outs', settings: 'Settings' };
@@ -22,6 +23,7 @@ function QueryState({ query }: { query: ReturnType<typeof useOutreachData> }) {
 }
 export default function OutreachPage() { const { data: me } = useMe(); return me?.id ? <OutreachDepartment key={me.id} businessId={me.id} /> : <Typography>Loading business…</Typography>; }
 function OutreachDepartment({ businessId }: { businessId: string }) {
+  const assistantName = useAssistantName();
   const location = useLocation(), [params, setParams] = useSearchParams();
   const section = location.pathname.split('/')[3] || 'overview';
   const offset = Math.max(0, Number(params.get('offset')) || 0), mailbox = params.get('mailbox') || '';
@@ -43,7 +45,7 @@ function OutreachDepartment({ businessId }: { businessId: string }) {
   </Stack>;
   return <Stack spacing={2} sx={{ minWidth: 0, '& .MuiButton-root': { minHeight: 44 }, overflowWrap: 'anywhere' }}>
     <Typography variant="h4">Outreach</Typography>
-    <Typography>Aria prepares; you decide. Every email needs your individual approval. Inbox sync freshness: unknown.</Typography>
+    <Typography>{assistantName} prepares; you decide. Every email needs your individual approval. Inbox sync freshness: unknown.</Typography>
     <Button variant="outlined" disabled={!owner.data || busy || !settings.data?.item} onClick={() => write('PATCH', 'settings', { pause_all: true })}>Pause all outreach{settings.data?.item?.pause_all ? ' — paused' : ''}</Button>
     {!owner.data && <Alert severity="info">Inspection only. Write controls require an active owner. The server checks account access on every request.</Alert>}
     {error && <Alert severity="error">{error}</Alert>}{notice && <Alert severity="success">{notice}</Alert>}
@@ -99,6 +101,7 @@ function Campaigns(c: Controls & Paging) {
     <RecordDialog title="Campaign settings" open={!!selected} close={() => setSelected('')}>{selected && <CampaignDetail key={selected} {...c} id={selected} accounts={accounts.data || []} mailboxes={mailboxes.data?.items || []} />}</RecordDialog></>;
 }
 function CampaignDetail(c: Controls & { id: string; accounts: OutreachRecord[]; mailboxes: OutreachRecord[] }) {
+  const assistantName = useAssistantName();
   const q = useOutreachData(c.businessId, `campaigns/${c.id}`);
   const [prospectOffset, setProspectOffset] = useState(0);
   const prospects = useOutreachData(c.businessId, `prospects?limit=20&offset=${prospectOffset}`);
@@ -109,7 +112,7 @@ function CampaignDetail(c: Controls & { id: string; accounts: OutreachRecord[]; 
   const campaign = q.data?.item;
   return <><QueryState query={q} />{campaign && <>{c.owner && <AutopilotSwitch businessId={c.businessId} campaign={{ id: c.id, version: campaign.version, sequence_version: campaign.sequence_version }} />}{c.owner && <CopyCampaign businessId={c.businessId} campaignId={c.id} />}<RecordText item={campaign} /><TextField label="Campaign name" value={name ?? campaign.name} onChange={e => setName(e.target.value)} /><MailboxChooser value={mailbox ?? campaign.mailbox_id} onChange={setMailbox} accounts={c.accounts} operational={c.mailboxes} /><Typography>After any dispatch history, use a new campaign to change sender.</Typography><TextField type="number" label="Daily cap" value={cap ?? campaign.daily_cap} onChange={e => setCap(Number(e.target.value))} /><Button disabled={!c.owner || c.busy} onClick={() => c.write('PATCH', `campaigns/${c.id}`, { version: campaign.version, name: name ?? campaign.name, mailbox_id: mailbox ?? campaign.mailbox_id, daily_cap: cap ?? campaign.daily_cap })}>Save campaign changes</Button>
     <Alert severity="info">Edit the three emails on the Emails tab: open the campaign there and press Edit.</Alert>
-    <Typography variant="h6">Enrol eligible prospects — maximum five active</Typography><QueryState query={prospects} />{prospects.data?.items?.map(p => <FormControlLabel key={p.id} control={<Checkbox disabled={!c.owner || p.eligibility !== 'eligible' || (!ids.includes(p.id) && ids.length >= 5)} checked={ids.includes(p.id)} onChange={(_, checked) => setIds(checked ? [...ids, p.id] : ids.filter(id => id !== p.id))} />} label={`${p.company || p.name || p.id} · ${p.eligibility}`} />)}<Pages offset={prospectOffset} setOffset={setProspectOffset} total={prospects.data?.total} /><Typography>The server rechecks brand, audience, suppression and other active sequences. Selection alone is not permission.</Typography><Button disabled={!c.owner || c.busy || !ids.length} onClick={async () => { const r = await c.write('POST', `campaigns/${c.id}/enrolments`, { prospect_ids: ids }); if (r) { setResult(r); setIds([]); } }}>Enrol selected prospects</Button><Button disabled={!c.owner || c.busy} onClick={async () => setResult(await c.write('POST', `campaigns/${c.id}/prepare`, {}))}>Prepare next emails</Button><Typography>Preparation only raises due cards. Each card still needs your tap to send.</Typography>{result && <RecordText item={result} />}{actions.isError && <Alert severity="warning">Approval cards unavailable. The existing Aria action API also requires Aria access.</Alert>}{actions.data?.filter(a => a.preview?.campaign_id === c.id).map(a => <ApprovalCard key={`${c.businessId}:${a.id}:${a.version}`} proposal={a} onChanged={refresh} />)}</>}</>;
+    <Typography variant="h6">Enrol eligible prospects — maximum five active</Typography><QueryState query={prospects} />{prospects.data?.items?.map(p => <FormControlLabel key={p.id} control={<Checkbox disabled={!c.owner || p.eligibility !== 'eligible' || (!ids.includes(p.id) && ids.length >= 5)} checked={ids.includes(p.id)} onChange={(_, checked) => setIds(checked ? [...ids, p.id] : ids.filter(id => id !== p.id))} />} label={`${p.company || p.name || p.id} · ${p.eligibility}`} />)}<Pages offset={prospectOffset} setOffset={setProspectOffset} total={prospects.data?.total} /><Typography>The server rechecks brand, audience, suppression and other active sequences. Selection alone is not permission.</Typography><Button disabled={!c.owner || c.busy || !ids.length} onClick={async () => { const r = await c.write('POST', `campaigns/${c.id}/enrolments`, { prospect_ids: ids }); if (r) { setResult(r); setIds([]); } }}>Enrol selected prospects</Button><Button disabled={!c.owner || c.busy} onClick={async () => setResult(await c.write('POST', `campaigns/${c.id}/prepare`, {}))}>Prepare next emails</Button><Typography>Preparation only raises due cards. Each card still needs your tap to send.</Typography>{result && <RecordText item={result} />}{actions.isError && <Alert severity="warning">Approval cards unavailable. The existing {assistantName} action API also requires {assistantName} access.</Alert>}{actions.data?.filter(a => a.preview?.campaign_id === c.id).map(a => <ApprovalCard key={`${c.businessId}:${a.id}:${a.version}`} proposal={a} onChanged={refresh} />)}</>}</>;
 }
 function Replies({ businessId, offset, mailbox, setParams }: { businessId: string; offset: number; mailbox: string; setParams: (p: Record<string, string>) => void }) {
   const accounts = useAccounts(businessId), q = useOutreachData(businessId, `replies?limit=20&offset=${offset}${mailbox ? '&mailbox_id=' + mailbox : ''}`);

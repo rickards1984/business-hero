@@ -69,6 +69,7 @@ import { applyBrandColor } from '@/pages/BrandingSettings';
 import SupportPanel from '@/components/SupportPanel';
 import SupportHelpButton from '@/components/SupportHelpButton';
 import { softSurface } from '@/lib/surfaces';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 /**
  * Get business initials from name
@@ -103,6 +104,7 @@ function TabPanel(props: TabPanelProps) {
 }
 
 export default function BusinessDashboard() {
+  const assistantName = useAssistantName();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { user, signOut, loading: authLoading } = useAuth();
@@ -530,11 +532,11 @@ export default function BusinessDashboard() {
                   src="/aria-avatar-160.webp"
                   srcSet="/aria-avatar-160.webp 160w, /aria-avatar-320.webp 320w, /aria-avatar-640.jpg 640w"
                   sizes="22px"
-                  alt="Aria"
+                  alt={`${assistantName}`}
                   style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                 />
               </Box>
-              Aria
+              {assistantName}
             </Button>
           </Box>
 
@@ -1264,10 +1266,10 @@ export default function BusinessDashboard() {
       {import.meta.env.DEV && <DebugPanel />}
 
       {/* Floating Aria Button */}
-      <Tooltip title="Talk to Aria" placement="left" TransitionComponent={Zoom}>
+      <Tooltip title={`Talk to ${assistantName}`} placement="left" TransitionComponent={Zoom}>
         <Fab
           color="primary"
-          aria-label="Talk to Aria"
+          aria-label={`Talk to ${assistantName}`}
           onClick={() => navigate('/app/assistant/chat')}
           sx={{
             position: 'fixed',
@@ -1297,7 +1299,7 @@ export default function BusinessDashboard() {
             src="/aria-avatar-160.webp"
             srcSet="/aria-avatar-160.webp 160w, /aria-avatar-320.webp 320w, /aria-avatar-640.jpg 640w"
             sizes="56px"
-            alt="Aria"
+            alt={`${assistantName}`}
             style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: '50%' }}
           />
         </Fab>

@@ -12,6 +12,7 @@ import {
   Typography,
 } from '@mui/material';
 import { apiRequest } from '@/lib/queryClient';
+import { useAssistantName } from '@/hooks/useAssistantName';
 
 /**
  * BH-012 — the month's receptionist minutes, visible BEFORE the limit
@@ -57,6 +58,7 @@ function readableError(err: unknown): string {
 }
 
 export default function ReceptionistUsage() {
+  const assistantName = useAssistantName();
   const [usage, setUsage] = useState<Usage | null>(null);
   const [cap, setCap] = useState('');
   const [saving, setSaving] = useState(false);
@@ -120,8 +122,8 @@ export default function ReceptionistUsage() {
         </Typography>
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
           {usage.used_minutes} of {usage.allowance_minutes} minutes used · {usage.remaining_minutes} left.
-          {usage.by_source && ` Receptionist ${usage.by_source.receptionist ?? '0.0'} · Aria voice ${usage.by_source.aria_voice ?? '0.0'}.`}
-          {' '}Shared by the receptionist and Aria's voice; resets at the start of each month.
+          {usage.by_source && ` Receptionist ${usage.by_source.receptionist ?? '0.0'} · ${assistantName} voice ${usage.by_source.aria_voice ?? '0.0'}.`}
+          {' '}Shared by the receptionist and {assistantName}'s voice; resets at the start of each month.
           Calls and voice chats are limited to 20 minutes each.
         </Typography>
         {allowance > 0 && (
@@ -131,14 +133,14 @@ export default function ReceptionistUsage() {
 
         {usage.state === 'allowance_exhausted' && isBlocking(usage) && (
           <Alert severity="error" sx={{ mb: 2 }}>
-            This month's voice minutes are used up, so new calls are not being answered and Aria's voice is paused. Switch on extra
+            This month's voice minutes are used up, so new calls are not being answered and {assistantName}'s voice is paused. Switch on extra
             minutes below to keep answering, or wait for the month to reset.
           </Alert>
         )}
         {usage.state === 'spend_cap_reached' && (
           <Alert severity="error" sx={{ mb: 2 }}>
             Your monthly cap for extra minutes (£{usage.spend_cap_gbp}) has been reached, so new calls
-            are not being answered and Aria's voice is paused. Raise the cap below, or wait for the month to reset.
+            are not being answered and {assistantName}'s voice is paused. Raise the cap below, or wait for the month to reset.
           </Alert>
         )}
         {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}

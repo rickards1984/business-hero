@@ -1,0 +1,152 @@
+[
+ {
+  "file": "pages/AdminAIModels.tsx",
+  "line": "<Typography variant=\"h1\">Aria's AI models</Typography>",
+  "reason": "platform-admin page: 'Aria' is the product's name for staff"
+ },
+ {
+  "file": "pages/AdminAIModels.tsx",
+  "line": "Choose which model does each of Aria's jobs, and what she falls back to if it's unavailable. A change takes",
+  "reason": "platform-admin page: 'Aria' is the product's name for staff"
+ },
+ {
+  "file": "pages/AdminDashboard.tsx",
+  "line": "<ListItemText primary=\"Aria's AI models\" />",
+  "reason": "platform-admin page: 'Aria' is the product's name for staff"
+ },
+ {
+  "file": "pages/AdminBusinessDetail.tsx",
+  "line": "{ key: 'aria_chat', label: 'Aria Chat', description: 'Aria assistant, text conversations and email summarisation', icon: '\\u{1F4AC}' },",
+  "reason": "platform-admin page: 'Aria' is the product's name for staff"
+ },
+ {
+  "file": "pages/AdminBusinessDetail.tsx",
+  "line": "{ key: 'aria_voice', label: 'Aria Voice', description: 'Aria assistant over voice, including realtime speech', icon: '\\u{1F3A4}' },",
+  "reason": "platform-admin page: 'Aria' is the product's name for staff"
+ },
+ {
+  "file": "components/board-meeting/PrepView.tsx",
+  "line": "Aria has prepared for your meeting",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/PrepView.tsx",
+  "line": "Aria will only reason from sources marked available. Gaps are acknowledged honestly during the meeting.",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/PrepView.tsx",
+  "line": "Aria will walk through these proportionately during the meeting.",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/PrepView.tsx",
+  "line": "Prep data is unavailable for this meeting. Aria will work from limited context.",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/MeetingChat.tsx",
+  "line": "setToast(`Aria will remember: ${entry.about}`);",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/MeetingChat.tsx",
+  "line": "Approaching the token limit. Aria will start wrapping up soon.",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/MeetingChat.tsx",
+  "line": "Aria is opening the meeting…",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/MeetingChat.tsx",
+  "line": "{m.role === 'aria' ? 'Aria' : 'You'}",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/MeetingChat.tsx",
+  "line": "Aria is thinking…",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/MeetingChat.tsx",
+  "line": "Aria suggests remembering: <strong>{entry.about}</strong> — {entry.meaning}",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/MeetingChat.tsx",
+  "line": "Aria will summarise what was discussed and capture any action items.",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/AriaMemoryPanel.tsx",
+  "line": ".catch((e) => setError((e as Error).message || 'Could not load what Aria remembers'));",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/AriaMemoryPanel.tsx",
+  "line": "<Typography variant=\"h3\">What Aria remembers</Typography>",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/AriaMemoryPanel.tsx",
+  "line": "Your own notes about the business: what payers, references and categories mean. Aria uses them",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/AriaMemoryPanel.tsx",
+  "line": "Aria lists one-off receipts from this amount (£500 if left empty). A builder might choose £5,000.",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/MeetingDetailView.tsx",
+  "line": "? 'Aria is preparing for this meeting. Check back closer to the scheduled time.'",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/SettingsPanel.tsx",
+  "line": "Choose how often you want to meet with Aria.",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/SettingsPanel.tsx",
+  "line": "Aria will give these topics more weight during the meeting.",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/SettingsPanel.tsx",
+  "line": "<Typography variant=\"h3\">Aria's tone</Typography>",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/SettingsPanel.tsx",
+  "line": "How directly Aria should give you feedback. Calibrated to your preference.",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/MeetingSummary.tsx",
+  "line": "{m.role === 'aria' ? 'Aria' : m.role === 'owner' ? 'You' : m.role}",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/UpgradePrompt.tsx",
+  "line": "Weekly or monthly executive board meetings with Aria, your AI strategic advisor.",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "components/board-meeting/UpgradePrompt.tsx",
+  "line": "Aria pulls in your financials, invoices, calls, emails, tasks and goals",
+  "reason": "MSG-2b: board meeting"
+ },
+ {
+  "file": "hooks/useAssistantName.ts",
+  "line": "export const DEFAULT_ASSISTANT_NAME = 'Aria';",
+  "reason": "the default (§10)"
+ },
+ {
+  "file": "components/AssistantNameField.tsx",
+  "line": "Reset to Aria",
+  "reason": "the reset button's copy (§10)"
+ }
+]
