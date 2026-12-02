@@ -489,6 +489,8 @@ def test_rls_enabled(db, table):
 
 @pytest.mark.parametrize("table", NEW_TABLES)
 def test_new_tables_have_no_policies(db, table):
+    db.execute("SELECT to_regclass(%s)", (f"public.{table}",))
+    assert db.fetchone()[0] is not None, f"{table} does not exist"
     db.execute("SELECT count(*) FROM pg_policies WHERE schemaname = 'public' AND tablename = %s", (table,))
     assert db.fetchone()[0] == 0
 
