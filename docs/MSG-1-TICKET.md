@@ -266,7 +266,7 @@ Read tools (including §3.8a's); `send_email` and `send_invoice_chase` and `crea
 
 ## 7 · Status
 
-v4 written after Codex packet review 3 used the third repair cycle. Mike (2 Dec 2026) approved a fourth review, no admin access to any conversation (§6.1), and the beta caps of 150 credits and £3 a day per business (§6.2), to be checked against the measured `turn_ceiling`. Awaiting Codex packet review 4.
+v4 written after Codex packet review 3 used the third repair cycle. Mike (2 Dec 2026) approved a fourth review, no admin access to any conversation (§6.1), and the beta caps of 150 credits and £3 a day per business (§6.2), to be checked against the measured `turn_ceiling`. **Codex packet review 4 APPROVED** (`audits/MSG-1-CODEX-PACKET-REVIEW-4.md`). Status: approved; next, MSG-1a's failing tests (Codex review, then Mike's review).
 
 ## 8 · Codex packet review 1: where each finding is answered
 
