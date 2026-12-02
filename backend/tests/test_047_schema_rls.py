@@ -440,23 +440,27 @@ def test_037_action_types_are_preserved(db, world, action_type):
                                 "expires_at": LATER})
 
 
-def test_card_conversation_cannot_be_deleted_while_referenced(db, world):
-    card(db, world)
-    with savepoint(db):
-        with pytest.raises(errors.ForeignKeyViolation):
-            db.execute("DELETE FROM assistant_conversations WHERE id = %s", (world["conv"],))
+def test_deleting_a_conversation_clears_card_and_task_links_and_keeps_privacy(db, world):
+    """Cards and tasks: SET NULL (§2). The card keeps owner_user_id, so it stays private."""
+    c = card(db, world)
+    t = insert(db, "tasks", {"business_id": world["biz_a"], "title": "a", "conversation_id": world["conv"],
+                             "created_by_user_id": world["a1"]})
+    db.execute("DELETE FROM assistant_conversations WHERE id = %s", (world["conv"],))
+    db.execute("SELECT owner_user_id, conversation_id, status FROM aria_actions WHERE id = %s", (c,))
+    assert db.fetchone() == (world["a1"], None, "proposed")
+    db.execute("SELECT created_by_user_id, conversation_id, title FROM tasks WHERE id = %s", (t,))
+    assert db.fetchone() == (world["a1"], None, "a")
+    assert visible(db, "aria_actions", c, "authenticated", world["a1"])
+    assert not visible(db, "aria_actions", c, "authenticated", world["a2"])
 
 
-def test_task_operation_key_unique_and_conversation_restricted(db, world):
+def test_task_operation_key_unique(db, world):
     insert(db, "tasks", {"business_id": world["biz_a"], "title": "a", "operation_key": "op-t",
                          "conversation_id": world["conv"], "created_by_user_id": world["a1"]})
     refused(db, "tasks_operation_key_uq", "tasks", {"business_id": world["biz_a"], "title": "b",
                                                      "operation_key": "op-t"})
     insert(db, "tasks", {"business_id": world["biz_a"], "title": "c"})            # legacy NULLs, many allowed
     insert(db, "tasks", {"business_id": world["biz_a"], "title": "d"})
-    with savepoint(db):
-        with pytest.raises(errors.ForeignKeyViolation):
-            db.execute("DELETE FROM assistant_conversations WHERE id = %s", (world["conv"],))
 
 
 def test_message_turn_link_is_cleared_not_cascaded(db, world):
@@ -628,21 +632,102 @@ FK_FREE = [("assistant_turns", "result_message_id"), ("assistant_tool_calls", "j
            ("aria_actions", "created_via"), ("tasks", "created_by_user_id"), ("tasks", "created_via")]
 
 
+REF_SCHEMA = {"users": "auth"}
+
+
 def fks(cur):
-    cur.execute("""SELECT c.relname, a.attname, r.relname, k.confdeltype FROM pg_constraint k
-                   JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-                   JOIN pg_class r ON r.oid = k.confrelid
-                   JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1]
-                   WHERE k.contype = 'f' AND n.nspname = 'public' AND array_length(k.conkey, 1) = 1""")
-    return {(t, col): (ref, act) for t, col, ref, act in cur.fetchall()}
+    """Every FK on the nine tables: (table, local columns) -> (ref schema, ref table, ref columns, ON DELETE)."""
+    cur.execute("""SELECT c.relname,
+                          (SELECT array_agg(a.attname ORDER BY x.ord) FROM unnest(k.conkey) WITH ORDINALITY x(n, ord)
+                             JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = x.n),
+                          rn.nspname, r.relname,
+                          (SELECT array_agg(a.attname ORDER BY x.ord) FROM unnest(k.confkey) WITH ORDINALITY x(n, ord)
+                             JOIN pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = x.n),
+                          k.confdeltype
+                     FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
+                     JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public'
+                     JOIN pg_class r ON r.oid = k.confrelid JOIN pg_namespace rn ON rn.oid = r.relnamespace
+                    WHERE k.contype = 'f'""")
+    return {(t, tuple(cols)): (sch, ref, tuple(rcols), act) for t, cols, sch, ref, rcols, act in cur.fetchall()}
 
 
 def test_foreign_keys_and_delete_actions(db):
     live = fks(db)
-    for key, want in EXPECTED_FKS.items():
-        assert live.get(key) == want, f"{key}: {live.get(key)} != {want}"
-    for key in FK_FREE:
-        assert key not in live, f"{key} must have no FK"
+    for (table, column), (ref, act) in EXPECTED_FKS.items():
+        want = (REF_SCHEMA.get(ref, "public"), ref, ("id",), act)
+        assert live.get((table, (column,))) == want, f"{table}.{column}: {live.get((table, (column,)))} != {want}"
+    for table, column in FK_FREE:
+        assert not [k for k in live if k[0] == table and column in k[1]], f"{table}.{column} must have no FK"
+    new = {k: v for k, v in live.items() if k[0] in NEW_TABLES}
+    assert set(new) == {(t, (c,)) for t, c in EXPECTED_FKS if t in NEW_TABLES}, "unexpected FK on a new table"
+
+
+# name -> exact index definition (pg_indexes.indexdef, whitespace-normalised)
+EXPECTED_UNIQUE = {
+    "assistant_turns_client_uq":
+        "CREATE UNIQUE INDEX assistant_turns_client_uq ON public.assistant_turns USING btree (user_id, conversation_id, client_turn_id)",
+    "assistant_turns_one_active_uq":
+        "CREATE UNIQUE INDEX assistant_turns_one_active_uq ON public.assistant_turns USING btree (conversation_id) "
+        "WHERE (state = ANY (ARRAY['claimed'::text, 'running'::text]))",
+    "assistant_turn_rounds_attempt_uq":
+        "CREATE UNIQUE INDEX assistant_turn_rounds_attempt_uq ON public.assistant_turn_rounds USING btree (turn_id, round, attempt)",
+    "assistant_turn_charges_seq_uq":
+        "CREATE UNIQUE INDEX assistant_turn_charges_seq_uq ON public.assistant_turn_charges USING btree (turn_id, seq)",
+    "assistant_tool_calls_operation_key_key":
+        "CREATE UNIQUE INDEX assistant_tool_calls_operation_key_key ON public.assistant_tool_calls USING btree (operation_key)",
+    "assistant_tool_calls_sequence_uq":
+        "CREATE UNIQUE INDEX assistant_tool_calls_sequence_uq ON public.assistant_tool_calls USING btree (turn_id, round, sequence)",
+    "assistant_tool_calls_target_uq":
+        "CREATE UNIQUE INDEX assistant_tool_calls_target_uq ON public.assistant_tool_calls USING btree (turn_id, target_key) "
+        "WHERE ((state = 'committed'::text) AND (target_key IS NOT NULL))",
+    "messenger_daily_usage_pkey":
+        "CREATE UNIQUE INDEX messenger_daily_usage_pkey ON public.messenger_daily_usage USING btree (business_id, uk_date)",
+    "aria_actions_operation_key_uq":
+        "CREATE UNIQUE INDEX aria_actions_operation_key_uq ON public.aria_actions USING btree (operation_key) "
+        "WHERE (operation_key IS NOT NULL)",
+    "tasks_operation_key_uq":
+        "CREATE UNIQUE INDEX tasks_operation_key_uq ON public.tasks USING btree (operation_key) "
+        "WHERE (operation_key IS NOT NULL)",
+}
+
+
+@pytest.mark.parametrize("name", sorted(EXPECTED_UNIQUE))
+def test_unique_index_is_exactly_as_specified(db, name):
+    db.execute("SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = %s", (name,))
+    row = db.fetchone()
+    assert row, f"{name} missing"
+    assert " ".join(row[0].split()) == EXPECTED_UNIQUE[name]
+
+
+def test_no_other_unique_indexes_on_new_tables(db):
+    db.execute("""SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename = ANY(%s)
+                  AND indexdef LIKE 'CREATE UNIQUE%%'""", (list(NEW_TABLES),))
+    names = {r[0] for r in db.fetchall()} - {f"{t}_pkey" for t in NEW_TABLES}
+    assert names == {n for n in EXPECTED_UNIQUE if not n.startswith(("aria_", "tasks_"))} - {"messenger_daily_usage_pkey"}
+
+
+def test_unique_scopes_allow_each_varied_component(db, world):
+    """Positive controls: varying any one key component is allowed (the keys are not over-restrictive)."""
+    t1, t2 = turn(db, world, state="done"), turn(db, world, state="done", client_turn_id="client-other-1")
+    r = {"business_id": world["biz_a"], "provider": "p", "model": "m", "outcome": "completed"}
+    insert(db, "assistant_turn_rounds", {**r, "turn_id": t1, "round": 1, "attempt": 1})
+    insert(db, "assistant_turn_rounds", {**r, "turn_id": t2, "round": 1, "attempt": 1})     # other turn
+    insert(db, "assistant_turn_rounds", {**r, "turn_id": t1, "round": 2, "attempt": 1})     # other round
+    insert(db, "assistant_turn_rounds", {**r, "turn_id": t1, "round": 1, "attempt": 2})     # other attempt
+    ch = {"business_id": world["biz_a"], "kind": "round", "provider": "p", "model": "m", "worst_pence": 1}
+    insert(db, "assistant_turn_charges", {**ch, "turn_id": t1, "seq": 1})
+    insert(db, "assistant_turn_charges", {**ch, "turn_id": t2, "seq": 1})                   # same seq, other turn
+    insert(db, "assistant_tool_calls", tool_call(world, t1, round=1, sequence=1))
+    insert(db, "assistant_tool_calls", tool_call(world, t2, round=1, sequence=1))           # other turn
+    insert(db, "assistant_tool_calls", tool_call(world, t1, round=2, sequence=1))           # other round
+    insert(db, "assistant_tool_calls", tool_call(world, t1, round=1, sequence=2))           # other sequence
+    other_conv = insert(db, "assistant_conversations", {"user_id": world["a1"], "business_id": world["biz_a"]})
+    turn(db, world, conversation_id=other_conv, client_turn_id="client-shared-1", state="done")
+    turn(db, world, client_turn_id="client-shared-1", state="done")                         # other conversation
+    turn(db, world, user_id=world["a2"], client_turn_id="client-shared-1", state="done",
+         conversation_id=insert(db, "assistant_conversations", {"user_id": world["a2"], "business_id": world["biz_a"]}))
+    db.execute("INSERT INTO messenger_daily_usage (business_id, uk_date) VALUES (%s, '2026-12-02'), "
+               "(%s, '2026-12-03'), (%s, '2026-12-02')", (world["biz_a"], world["biz_a"], world["biz_b"]))
 
 
 def test_deleting_a_populated_business_succeeds(db, world):
@@ -701,11 +786,19 @@ def test_valid_enum_values_are_accepted(db, world):
          settled_at="2026-12-02T10:00:00Z", reserved_credits=0, reserved_pence=0)
 
 
-@pytest.mark.parametrize("table", ASSISTANT_TABLES)
-def test_no_client_column_privileges(db, table):
-    db.execute("""SELECT count(*) FROM information_schema.column_privileges WHERE table_schema = 'public'
-                  AND table_name = %s AND grantee IN ('anon', 'authenticated')""", (table,))
-    assert db.fetchone()[0] == 0
+def no_column_privileges(cur, table, role):
+    """Effective column privileges, not only explicit grants."""
+    cur.execute("""SELECT bool_or(has_column_privilege(%s, %s::regclass, attname, p))
+                     FROM pg_attribute, unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) p
+                    WHERE attrelid = %s::regclass AND attnum > 0 AND NOT attisdropped""",
+                (role, f"public.{table}", f"public.{table}"))
+    return cur.fetchone()[0] is False
+
+
+@pytest.mark.parametrize("table", ASSISTANT_TABLES + NEW_TABLES)
+@pytest.mark.parametrize("role", ["anon", "authenticated"])
+def test_no_client_column_privileges(db, table, role):
+    assert no_column_privileges(db, table, role)
 
 
 def _part(snap, key, table):
@@ -754,15 +847,130 @@ def test_private_card_without_conversation_is_owner_only(db, world):
 
 # ------------------------------------------------------------------------------------------ 4 · rollbacks ---
 
-TX_CONTROL = re.compile(r"^\s*(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|END)\s*(TRANSACTION|WORK)?\s*;",
-                        re.I | re.M)
+def top_level_statements(text_):
+    """Split SQL into top-level statements, ignoring comments, quoted strings, quoted identifiers and
+    dollar-quoted bodies (so a DO block's BEGIN … END is never mistaken for transaction control)."""
+    out, buf, i, n = [], [], 0, len(text_)
+    while i < n:
+        ch = text_[i]
+        if text_.startswith("--", i):
+            j = text_.find("\n", i)
+            i = n if j < 0 else j + 1
+            continue
+        if text_.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if text_.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif text_.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            buf.append(" ")
+            continue
+        if ch in ("'", '"'):
+            j = i + 1
+            while j < n:
+                if text_[j] == ch and text_[j + 1:j + 2] == ch:
+                    j += 2
+                elif text_[j] == ch:
+                    break
+                else:
+                    j += 1
+            buf.append(" ")
+            i = j + 1
+            continue
+        m = re.match(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$", text_[i:])
+        if m:
+            tag = m.group(0)
+            j = text_.find(tag, i + len(tag))
+            buf.append(" ")
+            i = n if j < 0 else j + len(tag)
+            continue
+        if ch == ";":
+            out.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    if "".join(buf).strip():
+        out.append("".join(buf).strip())
+    return [st for st in out if st]
+
+
+TX_WORDS = re.compile(r"^(BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|SAVEPOINT|RELEASE|PREPARE\s+TRANSACTION"
+                      r"|SET\s+TRANSACTION|SET\s+SESSION\s+CHARACTERISTICS)\b", re.I)
+
+
+def has_tx_control(text_):
+    return any(TX_WORDS.match(st) for st in top_level_statements(text_))
 
 
 def run_file(cur, path):
     """Top-level transaction control is forbidden; procedural BEGIN … END inside DO blocks is fine."""
     text_ = path.read_text()
-    assert not TX_CONTROL.search(text_), f"{path.name} must not control the transaction"
+    assert not has_tx_control(text_), f"{path.name} must not control the transaction"
     cur.execute(text_)
+
+
+@pytest.mark.parametrize("text_", [
+    "DO $$\nBEGIN\n  RAISE NOTICE 'x';\nEND\n$$;\nSELECT 1;",
+    "DO $body$ BEGIN PERFORM 1; END; $body$ LANGUAGE plpgsql;",
+    "SELECT 'BEGIN; COMMIT;';",
+    "-- COMMIT;\nSELECT 1;",
+    "/* BEGIN; */ SELECT 1;",
+    'CREATE TABLE "commit" (id int);',
+])
+def test_tx_guard_allows(text_):
+    assert not has_tx_control(text_)
+
+
+@pytest.mark.parametrize("text_", [
+    "BEGIN;\nSELECT 1;", "SELECT 1; COMMIT;", "select 1;\ncommit", "COMMIT AND CHAIN;", "START TRANSACTION;",
+    "END;", "ROLLBACK;", "SAVEPOINT a;", "PREPARE TRANSACTION 'x';", "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;",
+    "DO $$ BEGIN NULL; END $$; COMMIT;",
+])
+def test_tx_guard_refuses(text_):
+    assert has_tx_control(text_)
+
+
+def populate(cur, w):
+    """One of every messenger row type, plus legacy rows, for retention checks."""
+    cur.execute("UPDATE businesses SET feature_flags = coalesce(feature_flags, '{}'::jsonb) || "
+                "'{\"messenger\": true}'::jsonb WHERE id IN (%s, %s)", (w["biz_a"], w["biz_b"]))
+    ids = {"cards": {s_: card(cur, w, status=s_) for s_ in ("proposed", "executing", "done", "failed",
+                                                           "dismissed", "expired")}}
+    ids["card_no_conv"] = insert(cur, "aria_actions", {"business_id": w["biz_a"], "action_type": "send_email",
+                                                       "payload": {"to": "c@example.invalid"}, "expires_at": LATER,
+                                                       "owner_user_id": w["a1"]})
+    ids["legacy_card"] = card(cur, w, private=False)
+    t = turn(cur, w, state="done")
+    ids["turn"] = t
+    cur.execute("UPDATE assistant_turns SET authorisation = '{\"operations\": []}', settled_credits = 1, "
+                "settled_pence = 0.42, settled_at = now() WHERE id = %s", (t,))
+    insert(cur, "assistant_turn_rounds", {"turn_id": t, "business_id": w["biz_a"], "round": 1, "attempt": 1,
+                                          "provider": "p", "model": "m", "content": "hi", "outcome": "completed",
+                                          "tool_calls": [{"provider_call_id": "c1", "tool": "create_task",
+                                                          "arguments": {"title": "x"}}]})
+    insert(cur, "assistant_turn_charges", {"turn_id": t, "business_id": w["biz_a"], "kind": "round", "seq": 1,
+                                           "provider": "p", "model": "m", "worst_pence": 2, "pence": 0.42,
+                                           "state": "completed", "input_tokens": 10, "output_tokens": 5,
+                                           "estimated": False})
+    insert(cur, "assistant_tool_calls", tool_call(w, t, target_key="create_task:x", result={"task_id": "t"}))
+    insert(cur, "assistant_messages", {"conversation_id": w["conv"], "business_id": w["biz_a"], "user_id": w["a1"],
+                                       "role": "assistant", "content": "done", "kind": "task", "turn_id": t,
+                                       "payload": {"task_id": "t", "sources": []}})
+    ids["task"] = insert(cur, "tasks", {"business_id": w["biz_a"], "title": "x", "conversation_id": w["conv"],
+                                        "created_by_user_id": w["a1"], "operation_key": "op-x", "created_via": t})
+    ids["legacy_task"] = insert(cur, "tasks", {"business_id": w["biz_a"], "title": "legacy"})
+    cur.execute("INSERT INTO messenger_daily_usage (business_id, uk_date, credits_used, pence_used) "
+                "VALUES (%s, '2026-12-02', 1, 0.42)", (w["biz_a"],))
+    ids["tomb"] = insert(cur, "assistant_conversations", {"user_id": w["a1"], "business_id": w["biz_a"],
+                                                          "origin": "messenger", "deleted_at": "2026-12-01T00:00:00Z"})
+    ids["tomb_card"] = insert(cur, "aria_actions", {"business_id": w["biz_a"], "action_type": "send_email",
+                                                    "payload": {"to": "c@example.invalid"}, "expires_at": LATER,
+                                                    "conversation_id": ids["tomb"], "owner_user_id": w["a1"]})
+    return ids
 
 
 def clear_messenger_rows(cur):
@@ -778,34 +986,40 @@ def snapshot(cur):
     return cur.fetchone()[0]
 
 
-def test_tx_control_guard_allows_do_blocks():
-    assert not TX_CONTROL.search("DO $$\nBEGIN\n  RAISE NOTICE 'x';\nEND\n$$;")
-    assert TX_CONTROL.search("BEGIN;\nSELECT 1;") and TX_CONTROL.search("select 1;\ncommit;")
 
 
-def test_r1_refuses_when_messenger_data_exists(db, world):
-    card(db, world)
-    with savepoint(db):
-        with pytest.raises(psycopg2.errors.RaiseException) as exc:
-            run_file(db, R1)
-        assert "047 R1: messenger data exists" in str(exc.value)
 
-
-@pytest.mark.parametrize("seed", ["task", "turn", "private_card_without_conversation", "messenger_conversation"])
-def test_r1_refuses_on_any_messenger_row(db, world, seed):
-    if seed == "task":
-        insert(db, "tasks", {"business_id": world["biz_a"], "title": "t", "created_by_user_id": world["a1"]})
-    elif seed == "turn":
-        turn(db, world, state="done")
-    elif seed == "messenger_conversation":
-        pass                                         # the world fixture's conversation has origin 'messenger'
-    else:
+@pytest.mark.parametrize("seed", ["private_card", "private_card_without_conversation", "task", "turn",
+                                  "messenger_conversation", "deleting_conversation", "deleted_conversation"])
+def test_r1_refuses_on_each_blocker_alone(db, world, seed):
+    """Each blocker on its own, starting from an otherwise R1-eligible database."""
+    clear_messenger_rows(db)
+    legacy = world["conv"]                                  # now origin 'legacy', no deletion marks
+    if seed == "private_card":
+        insert(db, "aria_actions", {"business_id": world["biz_a"], "action_type": "send_email", "payload": {},
+                                    "expires_at": LATER, "conversation_id": legacy, "owner_user_id": world["a1"]})
+    elif seed == "private_card_without_conversation":
         insert(db, "aria_actions", {"business_id": world["biz_a"], "action_type": "send_email", "payload": {},
                                     "expires_at": LATER, "owner_user_id": world["a1"]})
+    elif seed == "task":
+        insert(db, "tasks", {"business_id": world["biz_a"], "title": "t", "created_by_user_id": world["a1"]})
+    elif seed == "turn":
+        turn(db, world, conversation_id=legacy, state="done")
+    elif seed == "messenger_conversation":
+        db.execute("UPDATE assistant_conversations SET origin = 'messenger' WHERE id = %s", (legacy,))
+    elif seed == "deleting_conversation":
+        db.execute("UPDATE assistant_conversations SET deleting_at = now() WHERE id = %s", (legacy,))
+    else:
+        db.execute("UPDATE assistant_conversations SET deleted_at = now() WHERE id = %s", (legacy,))
     with savepoint(db):
         with pytest.raises(psycopg2.errors.RaiseException) as exc:
             run_file(db, R1)
         assert "047 R1: messenger data exists" in str(exc.value)
+
+
+def test_r1_runs_when_no_blocker_exists(db, world):
+    clear_messenger_rows(db)
+    run_file(db, R1)
 
 
 def test_r1_restores_the_pre_047_state_exactly(db):
@@ -822,10 +1036,22 @@ def test_r1_restores_the_pre_047_state_exactly(db):
     assert db.fetchone()[0].replace(" ", "") == POLICY_035.replace(" ", "")
 
 
-def test_forward_is_a_no_op_when_reapplied(db):
-    after = snapshot(db)
+def all_rows(cur):
+    out = {}
+    for table in ASSISTANT_TABLES + NEW_TABLES + ("aria_actions", "tasks"):
+        key = "business_id, uk_date" if table == "messenger_daily_usage" else "id"
+        cur.execute(sql.SQL("SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY {}), '[]') FROM public.{} t").format(
+            sql.SQL(key), sql.Identifier(table)))
+        out[table] = cur.fetchone()[0]
+    return out
+
+
+def test_forward_is_a_no_op_when_reapplied_to_populated_data(db, world):
+    populate(db, world)
+    meta, rows = snapshot(db), all_rows(db)
     run_file(db, FORWARD)
-    assert snapshot(db) == after
+    assert snapshot(db) == meta
+    assert all_rows(db) == rows
 
 
 def test_r1_then_forward_round_trip_preserves_legacy_data_and_backfills(db, world):
@@ -897,48 +1123,39 @@ def test_pre_check_refuses_drift(db, drift):
 
 
 def test_r2_never_reexposes_private_cards(db, world):
-    """Populated rehearsal: messenger enabled, every card state, tasks, turns, a tombstoned conversation.
-    R2 switches the messenger off, expires open private cards, keeps every row and its ownership, and leaves
-    no client path. (API privacy after R2 is verified separately in the runbook rehearsal, not here.)"""
-    db.execute("UPDATE businesses SET feature_flags = coalesce(feature_flags, '{}'::jsonb) || "
-               "'{\"messenger\": true}'::jsonb WHERE id IN (%s, %s)", (world["biz_a"], world["biz_b"]))
-    states = ("proposed", "executing", "done", "failed", "dismissed", "expired")
-    cards = {s_: card(db, world, status=s_) for s_ in states}
-    task_id = insert(db, "tasks", {"business_id": world["biz_a"], "title": "t", "created_by_user_id": world["a1"],
-                                   "conversation_id": world["conv"]})
-    turn_id = turn(db, world, state="done")
-    tomb = insert(db, "assistant_conversations", {"user_id": world["a1"], "business_id": world["biz_a"],
-                                                  "origin": "messenger", "deleted_at": "2026-12-01T00:00:00Z"})
-    tomb_card = insert(db, "aria_actions", {"business_id": world["biz_a"], "action_type": "send_email",
-                                            "payload": {"to": "c@example.invalid"}, "expires_at": LATER,
-                                            "conversation_id": tomb, "owner_user_id": world["a1"]})
-    db.execute("SELECT id, to_jsonb(a) - 'status' - 'updated_at' FROM aria_actions a WHERE owner_user_id = %s",
-               (world["a1"],))
-    before = dict(db.fetchall())
-
+    """Populated rehearsal (messenger enabled, every row type). R2 may change only: proposed private cards →
+    expired (with updated_at), and the messenger flag → off. Every other row is kept exactly, and no client
+    path remains. (API privacy after R2 is checked in the runbook rehearsal, not here.)"""
+    ids = populate(db, world)
+    before = all_rows(db)
     run_file(db, R2)
-
-    db.execute("SELECT id, status FROM aria_actions WHERE owner_user_id = %s", (world["a1"],))
-    after_status = dict(db.fetchall())
-    assert set(after_status) == set(before), "R2 must not delete private cards"
-    for state, cid in cards.items():
-        assert after_status[cid] == ("expired" if state == "proposed" else state), state
-    assert after_status[tomb_card] == "expired"
-    db.execute("SELECT id, to_jsonb(a) - 'status' - 'updated_at' FROM aria_actions a WHERE owner_user_id = %s",
-               (world["a1"],))
-    assert dict(db.fetchall()) == before                       # ownership, conversation link and content kept
-    for cid in list(cards.values()) + [tomb_card]:
+    after = all_rows(db)
+    open_private = {ids["cards"]["proposed"], ids["card_no_conv"], ids["tomb_card"]}
+    for table in before:
+        if table != "aria_actions":
+            assert after[table] == before[table], f"R2 changed {table}"
+            continue
+        b, a = {r["id"]: r for r in before[table]}, {r["id"]: r for r in after[table]}
+        assert set(a) == set(b), "R2 must not delete cards"
+        for cid, row in b.items():
+            if cid in open_private:
+                assert a[cid]["status"] == "expired"
+                assert {k: v for k, v in a[cid].items() if k not in ("status", "updated_at")} == \
+                    {k: v for k, v in row.items() if k not in ("status", "updated_at")}
+            else:
+                assert a[cid] == row, f"R2 changed card {cid}"
+    assert after["aria_actions"] and ids["legacy_card"] in {r["id"] for r in after["aria_actions"]}
+    private = list(ids["cards"].values()) + [ids["card_no_conv"], ids["tomb_card"]]
+    for cid in private:
         assert visible(db, "aria_actions", cid, "authenticated", world["a1"])
         assert not visible(db, "aria_actions", cid, "authenticated", world["a2"])
         assert not visible(db, "aria_actions", cid, "authenticated", world["admin"])
-    db.execute("SELECT created_by_user_id, conversation_id FROM tasks WHERE id = %s", (task_id,))
-    assert db.fetchone() == (world["a1"], world["conv"])
-    db.execute("SELECT state FROM assistant_turns WHERE id = %s", (turn_id,))
-    assert db.fetchone()[0] == "done"
+    assert visible(db, "aria_actions", ids["legacy_card"], "authenticated", world["a2"])
     for table in ASSISTANT_TABLES + NEW_TABLES:
         for role in ("anon", "authenticated"):
             for privilege in PRIVILEGES:
                 db.execute("SELECT has_table_privilege(%s, %s, %s)", (role, f"public.{table}", privilege))
                 assert db.fetchone()[0] is False, (table, role, privilege)
+            assert no_column_privileges(db, table, role)
     db.execute("SELECT count(*) FROM businesses WHERE coalesce((feature_flags->>'messenger')::boolean, false)")
     assert db.fetchone()[0] == 0                               # switched off everywhere

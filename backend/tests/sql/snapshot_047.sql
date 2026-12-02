@@ -1,7 +1,9 @@
--- MSG-1a: a catalog snapshot of the tables 047 touches (and whether its new tables exist).
+-- MSG-1a: a catalog snapshot of the nine tables 047 touches or creates (absent tables contribute nothing).
 -- Used by scripts/rls-local.sh (saved to harness.pre047 before 047 is applied) and by
 -- backend/tests/test_047_schema_rls.py, so R1 can be compared with the true pre-047 state.
-WITH touched(t) AS (VALUES ('assistant_conversations'), ('assistant_messages'), ('aria_actions'), ('tasks'))
+WITH touched(t) AS (VALUES ('assistant_conversations'), ('assistant_messages'), ('aria_actions'), ('tasks'),
+  ('assistant_turns'), ('assistant_turn_rounds'), ('assistant_turn_charges'), ('assistant_tool_calls'),
+  ('messenger_daily_usage'))
 SELECT jsonb_build_object(
   'columns', (SELECT jsonb_agg(jsonb_build_array(c.relname, a.attname, format_type(a.atttypid, a.atttypmod),
                                                  a.attnotnull, pg_get_expr(d.adbin, d.adrelid))
