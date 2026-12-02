@@ -1,6 +1,6 @@
 # MSG — Aria Messenger: our own messaging app (DESIGN, v4)
 
-**Status:** accepted by Mike 27 Nov 2026 (§12) after Codex design review 4 approved. **2 Dec 2026: §4.3a (a colleague, not a feed) added at Mike's direction, D10; v2 answers Codex design review 5 (`audits/MSG-1-CODEX-DESIGN-REVIEW-5.md`, 1 P1, 6 P2); under review 6.** History: v2 answered Codex design review 1 (`audits/MSG-1-CODEX-DESIGN-REVIEW-1.md`); v3 answered review 2; v4 answers review 3 (`audits/MSG-1-CODEX-DESIGN-REVIEW-3.md`, one P1). §10 maps every finding to its answer; §11 lists what review 3 carried into the task packets. Next: Codex design review 4, then Mike accepts the boundary (CLAUDE.md: no large implementation stream begins before both). Each ticket then gets its own AGENTS.md §6 task packet (`docs/MSG-n-TICKET.md`) with negative acceptance criteria, required tests and verification commands, reviewed before it starts.
+**Status:** accepted by Mike 27 Nov 2026 (§12) after Codex design review 4 approved. **2 Dec 2026: §4.3a (a colleague, not a feed) added at Mike's direction, D10; v3 answers Codex design reviews 5 and 6 (`audits/MSG-1-CODEX-DESIGN-REVIEW-5.md`, `-6.md`); under review 7.** History: v2 answered Codex design review 1 (`audits/MSG-1-CODEX-DESIGN-REVIEW-1.md`); v3 answered review 2; v4 answers review 3 (`audits/MSG-1-CODEX-DESIGN-REVIEW-3.md`, one P1). §10 maps every finding to its answer; §11 lists what review 3 carried into the task packets. Next: Codex design review 4, then Mike accepts the boundary (CLAUDE.md: no large implementation stream begins before both). Each ticket then gets its own AGENTS.md §6 task packet (`docs/MSG-n-TICKET.md`) with negative acceptance criteria, required tests and verification commands, reviewed before it starts.
 **Owner:** Mike. **Author:** Claude Code. **Date:** 27 Nov 2026.
 **Builds on:** NS-B10 (approval cards, `services/aria_actions.py`), AI-1 (router), ARIA-1/1b (inbox, reply learning, 046), BH-012 (metering), PROFIT-1 (`profit_guard`), BRIEF-1 (`services/whatsapp_briefings.py`), OUT top-ups (`services/outreach_billing.py`), the Capacitor shell (commit 357b324).
 
@@ -84,7 +84,7 @@ Server-enforced, each with tests; prompt wording is never the control (`test_ari
 - Independent of `whatsapp_configs`. BRIEF-1's weekly/monthly WhatsApp summaries, task reminders and alerts keep running unchanged; whether to retire them later is D7.
 - Brief model cost is free to the customer but recorded in platform metering and capped per business per day.
 
-### 4.3a A colleague, not a feed (Mike, 2 Dec 2026; v2 answers Codex design review 5)
+### 4.3a A colleague, not a feed (Mike, 2 Dec 2026; v3 answers Codex design reviews 5 and 6)
 
 Mike's rule for everything Aria raises unprompted (the brief, proactive messages in chat, push): **she reports what she did that matters and what she can do next, and otherwise says nothing.** It applies to MSG-1 (proactive messages), MSG-6 (brief and push) and MSG-10 (job summaries). Every point is a server-side rule with tests; prompt wording is never the control. The model only phrases items the server has already selected.
 
@@ -93,39 +93,45 @@ Mike's rule for everything Aria raises unprompted (the brief, proactive messages
 - Cards that already exist (from an earlier owner turn, an authorised job, or today's dashboard flows) may be *mentioned* and linked, within §5.1 visibility.
 - AUTO-1 (invoice chasing) and OUT-11 (outreach) standing permissions, the receptionist and finished jobs are **reporting sources only**. They never authorise a messenger action.
 
-**2. What counts as an item: fixed predicates, one per type.** Each source is a function returning items with `type`, `event_key` (stable identity), `occurred_at`, `rank_group` and `record_link`, after §5.1 visibility is applied (an item a user can't see is never counted, grouped or pushed).
+**2. Events: fixed predicates, one per type.** Each source is a function returning events after §5.1 visibility is applied (an event a user can't see is never counted, grouped or pushed). An event has a **stable identity** `event_key` (the type plus the record id, e.g. `invoice_overdue:<invoice id>`), a **state** `state_key` (the facts that would make it worse: days-overdue band, newest message id in the thread, minutes to expiry band), `money_pence` (0 where none), `occurred_at`, and a link to its record.
 
-| Type | Eligible when | Rank group |
-|---|---|---|
-| `chase_done` | `aria_actions.action_type = 'send_invoice_chase'` and `status = 'done'`, `executed_at` in the window. `proposed`, `failed`, `expired`, `dismissed` and `executing` (outcome unknown) never produce a success report; `executing` older than 15 minutes produces a `chase_unknown` item ("I couldn't confirm one chase went — please check") instead. Counts say emails sent and invoices covered separately. | 1 money |
-| `invoice_overdue` | Unpaid, `due_date` ≥ 30 days past, no `chase_done` for it in the last 7 days | 1 money |
-| `email_awaiting` | `inbox_sorting.is_important(category, priority)` **and** category is not `fyi` **and** received in the last 72 hours **and** no later message in the same `provider_thread_id` from the connected account's own address **and** no `done` reply card for it. (MSG-6's packet verifies sent mail is synced; if not, the last condition uses approved reply cards only and the brief says "that I can see".) | 2 customers waiting |
-| `call_callback` | Receptionist call with outcome `voicemail`, or a summary flagged as asking for a callback, in the window, with no later outbound call or task done for that caller | 2 customers waiting |
-| `calls_summary` | All receptionist calls in the window, grouped into one line of counts by outcome; left out when the count is 0 | 3 diary/activity |
-| `diary_today` | Calendar events today | 3 |
-| `task_due` | Tasks due today or overdue, not done | 4 |
-| `card_waiting` | A visible card in `proposed`, expiring within 24 hours | 2 |
-| `job_done` | A job of this user finished since the last brief | 4 |
+| Type | Eligible when | Window | Rank |
+|---|---|---|---|
+| `chase_unknown` | `send_invoice_chase` in `executing` for over 15 minutes (outcome unknown) | until the owner resolves it on the dashboard | 1 |
+| `chase_done` | `send_invoice_chase` with `status = 'done'`. `proposed`, `failed`, `expired`, `dismissed` and `executing` never produce a success report. Emails sent and invoices covered are counted separately | `executed_at` since the user's previous brief (first brief: last 24 hours) | 1 |
+| `invoice_overdue` | `home_summary.invoice_owed` is true (balance above zero, not archived, not a settled or never-issued status) and due date passed. No chase *offer* is made for a customer with an unresolved (`executing`) chase, as AUTO-1 does; the line links to that action instead | while owed | 1 |
+| `money_in` | Payments recorded (from `briefing_data`) | since the previous brief | 1 |
+| `invoice_due_soon` | Owed and due in the next 7 days | while true | 3 |
+| `email_awaiting` | In the connected account (`email_account_id`): `inbox_sorting.is_important` and category not `fyi`; **and** no later message in the same `(email_account_id, provider_thread_id)` from that account's own address; **and** no reply action for it with `status = 'done'`. Approval alone never counts as a reply. A message with no thread id matches on itself only. If MSG-6 finds sent mail isn't synced, the brief says "that I can see" | received in the last 14 days | 2 |
+| `call_callback` | A receptionist call with outcome `voicemail`, or with `intent = 'callback'` (MSG-6's packet confirms the receptionist stores this value; if it doesn't, voicemail only), not yet marked resolved: the owner taps **Done** on the line, or a task created from that call is done | 7 days | 2 |
+| `card_waiting` | A visible card in `proposed`, expiring within 24 hours | until it expires | 2 |
+| `calls_summary` | Receptionist calls, counted by outcome | since the previous brief | 3 |
+| `diary_today` | Calendar events today | today | 3 |
+| `task_due` | Tasks due today or overdue, not done | while true | 4 |
+| `job_done` | A job of this user finished | since the previous brief | 4 |
 
-**3. Grouping, then ranking, then the cap.** Items of one type are grouped into one line with counts ("Chased 3 invoices for £4,200; 2 more are over 30 days"). Lines are ranked by rank group, then by money at stake (descending), then `occurred_at` (oldest first), then `event_key`. A brief shows **at most 5 lines**; the rest becomes one line, "and 3 smaller things", which opens them. A zero count is never shown.
+**3. Grouping, then ranking, then the cap.** Events are grouped **by type only**; types are never combined in one line. A group's `money_pence` is the sum of its members (0 if none), its `occurred_at` the oldest member's, its identity the type plus the sorted member keys. Lines are ranked by rank, then `money_pence` descending, then `occurred_at` oldest first, then identity. A brief shows **at most 5 lines in total**: if more than 5 qualify, 4 are shown and the fifth is "and N smaller things", which opens the rest. A zero count is never shown.
 
-**4. Quiet, but never falsely quiet (North Star P2).** Each source reports `ok`, `stale` or `unavailable` (failed, disconnected, or last synced over 6 hours ago for email, 24 hours for accounts). "Nothing needs you this morning" is allowed only when **every** source the business has connected is `ok` and has no eligible item. Otherwise the brief names what it couldn't check ("I couldn't reach your inbox this morning; everything else is quiet"). Suppression (§6 below) never turns into "nothing needs you": it reads "nothing new needs you".
+**4. Quiet, but never falsely quiet (North Star P2).** Each source reports one of: `ok` (checked successfully this run and synced within its limit: email 6 hours, accounts 24 hours, calendar 6 hours); `stale` (checked, but last sync older than that limit); `unavailable` (the check failed or the connection is broken). "Nothing needs you this morning" is allowed only when every connected source is `ok` and no type has an eligible event; it is phrased to its coverage: "Nothing new in your inbox, calls or money since yesterday." A `stale` source is named in the brief ("your accounts last updated Tuesday") but does not push; an `unavailable` source is named and makes the brief push-eligible. Suppression (§6) never turns into "nothing needs you".
 
-**5. Push: one eligibility contract (replaces the push lines in §4.3 and §5.11).**
+**5. Push and repetition: one contract (replaces the push lines in §4.3 and §5.11).**
 - **Urgent** means exactly: `call_callback`; `email_awaiting` with category `complaint` or `money`, or priority 5; `card_waiting` expiring within 2 hours; `chase_unknown`.
-- **Brief-ready push** only when the brief has at least one line in rank groups 1–2, or a source is `unavailable`. A quiet day sends no push.
-- **Other pushes:** urgent items only, at most 3 per user per local day (business time zone, midnight to midnight), never in quiet hours (held until they end, then sent only if still eligible). Job-finished and ordinary card-waiting notifications appear in chat, not as push.
-- **Identity and repetition:** a durable `proactive_deliveries` row (business_id, user_id, channel `brief|chat|push`, `event_key`, local date, sent_at) with UNIQUE (business_id, user_id, channel, event_key). The cap is counted from these rows in the same transaction that inserts one, with the user's row locked, so two workers can't both send the third. The same event is never pushed twice; it re-alerts only if its state worsens (a new email in the thread, the card now within 2 hours of expiry), which gives it a new `event_key`.
-- **R6 unchanged:** every push is generic ("Aria has something that needs you"; the assistant's own name). Names, amounts and email text appear only inside the signed-in app.
-- **In-chat proactive messages** (MSG-1) use the same predicates, at most 2 per user per local day outside the brief, and never repeat an `event_key` already delivered on any channel that day.
+- **Brief-ready push** only when the brief has a line of rank 1 or 2, or a source is `unavailable`. A quiet day sends no push.
+- **Other pushes:** urgent events only, at most 3 per user per local day (business time zone, midnight to midnight), never in quiet hours (held, then sent only if still eligible). Job-finished and ordinary card-waiting appear in chat, not as push.
+- **Identity is separate from delivery.** `proactive_events` (business_id, user_id, `event_key`, `state_key`, first_seen_at, resolved_at), UNIQUE (business_id, user_id, event_key). `proactive_deliveries` (event id, `state_key`, channel `brief|chat|push`, local date, sent_at).
+  - **Brief:** an event still eligible is reported in every brief within its window (an overdue invoice appears each morning; that's the point of a brief). UNIQUE (event, channel, local date) stops it appearing twice in one day.
+  - **Push and in-chat proactive messages:** UNIQUE (event, `state_key`, channel). The same event at the same state is never pushed or messaged again; it re-alerts only when its `state_key` changes for the worse (a new message in the thread, the next overdue band at 30/60/90 days, a card now within 2 hours of expiry).
+  - The daily caps are counted from these rows in the same transaction that inserts one, with the user's event rows locked, so two workers can't both send the third.
+- **R6 unchanged:** every push is generic ("Aria has something that needs you", in the assistant's own name). Names, amounts and email text appear only inside the signed-in app.
+- **In-chat proactive messages** (MSG-1) use the same predicates, at most 2 per user per local day outside the brief.
 
-**6. Learning what's noise.** Scoped per business **and** user. Each *offer* (suggestion chip) has a type from the table above. "Dismissed" means an explicit tap on "Not useful"; ignoring an offer counts for nothing. Repeated taps on the same delivered item (any device) count once. After **3 dismissals of distinct items of one type in a rolling 30 days, with no tap on that type's offers in between**, the offer is no longer made; the item itself is still reported, and urgent items are never affected. Settings → Aria lists suppressed offers; re-enabling clears that type's count. State lives in `proactive_preferences` (business_id, user_id, type, dismissals jsonb of {event_key, at}, suppressed_at).
+**6. Learning what's noise.** Scoped per business **and** user. Each *offer* (suggestion chip) has the type of the line it belongs to (§2). "Dismissed" means an explicit tap on "Not useful"; ignoring an offer counts for nothing. Repeated taps on the same delivered item (any device) count once. After **3 dismissals of distinct items of one type in a rolling 30 days, with no tap on that type's offers in between**, the offer is no longer made; the item itself is still reported, and urgent items are never affected. Settings → Aria lists suppressed offers; re-enabling clears that type's count. State lives in `proactive_preferences` (business_id, user_id, type, dismissals jsonb of {event identity, at}, suppressed_at).
 
 **7. The dashboard is one tap away** from every line ("Open in Business Hero"), on the exact record, or the filtered list for a grouped line.
 
-**Migrations:** `proactive_deliveries` and `proactive_preferences` join migration 051 (MSG-6, with `push_devices`). MSG-1's in-chat proactive messages wait for 051, or ship without them.
+**Migrations:** `proactive_events`, `proactive_deliveries` and `proactive_preferences` join migration 051 (MSG-6, with `push_devices`). MSG-1's in-chat proactive messages wait for 051, or ship without them.
 
-**Tests (in the ticket that shows each item):** each predicate's positive and negative cases, including every non-`done` chase state; a zero count never appears; grouping before ranking with more than 5 lines and stable tie-breaks; a quiet day with all sources `ok` (no push) versus a source `unavailable` (named, push sent); push cap under two concurrent workers; no repeat `event_key`; re-alert on worsened state; generic push payloads (R6); same-business other-user items invisible; dismissal counting (distinct items, per user, ignore ≠ dismiss, re-enable resets, urgent unaffected); a chip tap goes through the turn authorisation; every figure grounded (R5).
+**Tests (in the ticket that shows each item):** each predicate's positive and negative cases, including every non-`done` chase and reply state, an approved-but-unsent reply, an archived or settled invoice, an unresolved chase blocking a new offer, and a resolved callback; a zero count never appears; grouping before ranking with more than 5 lines and stable tie-breaks; a quiet day with all sources `ok` (no push) versus `stale` (named, no push) versus `unavailable` (named, push); push cap under two concurrent workers; an overdue invoice in consecutive briefs but pushed once; re-alert only on a worse `state_key`; a first brief with no previous one; generic push payloads (R6); same-business other-user items invisible; dismissal counting (distinct items, per user, ignore ≠ dismiss, re-enable resets, urgent unaffected); a chip tap goes through the turn authorisation; every figure grounded (R5).
 
 ### 4.4 Renaming the assistant
 
@@ -277,7 +283,7 @@ Mike's rule for everything Aria raises unprompted (the brief, proactive messages
 | 048 | MSG-3 | `aria_credit_balances`, `aria_credit_reservations`, `aria_credit_ledger`, `aria_credit_purchases` |
 | 049 | MSG-4 | `assistant_attachments`, private bucket and storage policies; alter `quotes` (source, quote_revision, reviewed_revision, operation_key UNIQUE, created_via) |
 | 050 | MSG-7 | `account_deletions` |
-| 051 | MSG-6 | `push_devices`, `proactive_deliveries`, `proactive_preferences` (§4.3a) |
+| 051 | MSG-6 | `push_devices`, `proactive_events`, `proactive_deliveries`, `proactive_preferences` (§4.3a) |
 | 052 | MSG-9 | `business_documents` (with operation_key, created_via), `storage_connections`; extend `aria_actions_type_chk` (today set in 037) with `save_to_drive` |
 | 053 | MSG-10 | `aria_job_schedules`, `aria_jobs`; `assistant_tool_calls` reused for job steps |
 
@@ -380,6 +386,16 @@ Each ticket adds the Aria read tools for its own data and grounding tests for ev
 | 5 P2 repetition | §4.3a §5: `proactive_deliveries` unique event key, locked cap, re-alert only on new key; visibility first (§2) |
 | 6 P2 push contradictions | §4.3 and §5.11 now point to §4.3a §5; R6 generic payloads |
 | 7 P2 false reassurance | §4.3a §4: source health; "nothing needs you" only when all sources `ok` |
+
+### Codex review 6 (§4.3a v2)
+
+| Finding | Answer |
+|---|---|
+| 1 recurring briefs vs uniqueness | §4.3a §5: `proactive_events` (identity) separate from `proactive_deliveries`; brief unique per day, push/chat per state; windows per type in §2 |
+| 2 grouped ranking | §4.3a §3: by type only, group money/time/identity defined, overflow takes the fifth slot; `chase_unknown` in the table |
+| 3 invoices not owed | `invoice_owed` semantics; no chase offer while a send is unresolved |
+| 4 reply and callback contracts | reply needs `done` or a later sent message in the same account+thread; callback resolved by Done or a linked task |
+| 5 false reassurance by catalogue | money in / due soon added from §4.3; empty state phrased to coverage; `stale` vs `unavailable` defined with push treatment |
 
 ## 11 · Carried into the task packets (Codex review 3, not design blockers)
 
