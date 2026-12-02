@@ -855,6 +855,7 @@ def top_level_statements(text_):
         ch = text_[i]
         if text_.startswith("--", i):
             j = text_.find("\n", i)
+            buf.append(" ")                  # a comment separates tokens: START--x\nTRANSACTION is two words
             i = n if j < 0 else j + 1
             continue
         if text_.startswith("/*", i):
@@ -869,9 +870,13 @@ def top_level_statements(text_):
             buf.append(" ")
             continue
         if ch in ("'", '"'):
+            escape = ch == "'" and i > 0 and text_[i - 1] in "eE" and (i < 2 or not (text_[i - 2].isalnum()
+                                                                                   or text_[i - 2] == "_"))
             j = i + 1
             while j < n:
-                if text_[j] == ch and text_[j + 1:j + 2] == ch:
+                if escape and text_[j] == "\\":
+                    j += 2                           # E'...\'...': a backslash escapes the next character
+                elif text_[j] == ch and text_[j + 1:j + 2] == ch:
                     j += 2
                 elif text_[j] == ch:
                     break
@@ -920,6 +925,8 @@ def run_file(cur, path):
     "-- COMMIT;\nSELECT 1;",
     "/* BEGIN; */ SELECT 1;",
     'CREATE TABLE "commit" (id int);',
+    "SELECT E'a\\'; COMMIT;';",
+    "SELECT 'a\\'; SELECT 1;",
 ])
 def test_tx_guard_allows(text_):
     assert not has_tx_control(text_)
@@ -929,6 +936,8 @@ def test_tx_guard_allows(text_):
     "BEGIN;\nSELECT 1;", "SELECT 1; COMMIT;", "select 1;\ncommit", "COMMIT AND CHAIN;", "START TRANSACTION;",
     "END;", "ROLLBACK;", "SAVEPOINT a;", "PREPARE TRANSACTION 'x';", "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;",
     "DO $$ BEGIN NULL; END $$; COMMIT;",
+    "SELECT E'it\\'s'; COMMIT;",
+    "START-- comment\nTRANSACTION;",
 ])
 def test_tx_guard_refuses(text_):
     assert has_tx_control(text_)
