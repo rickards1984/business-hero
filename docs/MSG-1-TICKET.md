@@ -44,7 +44,7 @@
 | | `turn_id` | uuid NULL → `assistant_turns` ON DELETE SET NULL |
 | `assistant_turns` | `business_id` | uuid NOT NULL → businesses |
 | | `user_id` | uuid NOT NULL (the conversation's user; enforced by the claim, tested) |
-| | `conversation_id` | uuid NOT NULL → assistant_conversations ON DELETE RESTRICT |
+| | `conversation_id` | uuid NOT NULL → assistant_conversations ON DELETE NO ACTION |
 | | `client_turn_id` | text NOT NULL CHECK length 8–64 |
 | | `fingerprint` | text NOT NULL (sha256 hex of the request, §3.3) |
 | | `uk_date` | date NOT NULL (the admission day, §3.2) |
@@ -85,17 +85,18 @@
 | `messenger_daily_usage` | key | PK (business_id → businesses, uk_date date) |
 | | counters | `credits_reserved`, `credits_used` int NOT NULL DEFAULT 0 CHECK ≥ 0; `pence_reserved`, `pence_used` numeric(10,2) NOT NULL DEFAULT 0 CHECK ≥ 0; `updated_at` |
 | `aria_actions` | `owner_user_id` | uuid NULL (set ⇒ the card is private to that user) |
-| | `conversation_id` | uuid NULL → assistant_conversations ON DELETE RESTRICT |
+| | `conversation_id` | uuid NULL → assistant_conversations ON DELETE NO ACTION |
 | | `operation_key` | text NULL, partial UNIQUE WHERE NOT NULL |
 | | `created_via` | uuid NULL (turn id) |
 | | check | CHECK (conversation_id IS NULL OR owner_user_id IS NOT NULL), added NOT VALID then VALIDATE (existing rows are NULL). 037's type and status checks unchanged. |
 | `tasks` | `created_by_user_id` | uuid NULL |
-| | `conversation_id` | uuid NULL → assistant_conversations ON DELETE RESTRICT |
+| | `conversation_id` | uuid NULL → assistant_conversations ON DELETE NO ACTION |
 | | `operation_key` | text NULL, partial UNIQUE WHERE NOT NULL; `created_via` uuid NULL (turn id) |
 
 - **Provenance:** existing rows keep NULL in every new column (legacy, business-wide, as today). Only `assistant_conversations.last_message_at` is backfilled, from the newest message per conversation; messages whose conversation is missing are counted in the VERIFY output and left alone.
 - **Policy:** `aria_actions_member_read` replaced by: `(is_business_member(auth.uid(), business_id) AND (owner_user_id IS NULL OR owner_user_id = auth.uid())) OR (is_platform_admin(auth.uid()) AND owner_user_id IS NULL)`. Privacy rests on `owner_user_id`, which nothing ever clears, so a card stays private after its conversation is deleted. Platform admins lose read access to private cards (design §5.1).
-- **Grants and the client-access boundary (design §5.2: RLS on, no client grants):** new tables: RLS enabled, no policies, `REVOKE ALL FROM anon, authenticated`, grants to `service_role` only. **Every touched table** (`assistant_conversations`, `assistant_messages`, `tasks`, `aria_actions`) is checked by the runbook's PRE block against an expected list (RLS enabled; for the assistant tables no `anon`/`authenticated` grants; for `tasks` and `aria_actions` exactly the grants and policies captured in `028_baseline_live_state.sql` and 035). **Any drift aborts the migration** before it changes anything, and is reported to Mike. VERIFY asserts the same lists afterwards, with only the `aria_actions` read policy changed.
+- **Closing an existing gap (found 2 Dec 2026 while writing 1a's tests):** production's census (`audits/BH-001-prod-Q3-table-grants-TRUNCATED-2026-09-24.csv`, `-Q2-policies-`) shows `anon` and `authenticated` hold **every** privilege on `assistant_conversations` and `assistant_messages`, and the `*_member_access` policies (`028_baseline_live_state.sql`) let any business member or platform admin read **and write** any user's conversations and messages through the Supabase client. No frontend code reads these tables directly (`grep "from('assistant_"` in `frontend/client/src`: none); the backend uses the service role. 047 therefore **revokes all `anon` and `authenticated` privileges** on both tables and replaces each `*_member_access` policy with a read-only owner policy (`FOR SELECT TO authenticated USING (user_id = auth.uid())`), kept only as defence in depth since no grant remains. R1 rollback restores the census grants and policies exactly; R2 keeps them revoked.
+- **Grants and the client-access boundary (design §5.2: RLS on, no client grants):** new tables: RLS enabled, no policies, `REVOKE ALL FROM anon, authenticated`, grants to `service_role` only. **Every touched table** (`assistant_conversations`, `assistant_messages`, `tasks`, `aria_actions`) is checked by the runbook's PRE block against an expected list (RLS enabled; for the assistant tables exactly the census state above (full client grants and the `*_member_access` policies), which 047 then revokes; for `tasks` and `aria_actions` exactly the grants and policies captured in `028_baseline_live_state.sql` and 035). **Any drift aborts the migration** before it changes anything, and is reported to Mike. VERIFY asserts the same lists afterwards, with only the `aria_actions` read policy changed.
 - **Rollback**, two procedures in the runbook:
   - **R1 (no messenger data yet):** checked by `SELECT count(*) FROM aria_actions WHERE owner_user_id IS NOT NULL` = 0, no task with `created_by_user_id`, and `assistant_turns` empty. Restores the 035 policy text exactly (diffed against the before-snapshot), drops the new tables, columns, indexes and constraints.
   - **R2 (messenger data exists):** drops nothing that holds private data and **never restores the business-wide policy while a conversation card exists**. It disables the messenger (feature off for every business), expires every `proposed` private card, and keeps the narrowed policy, the ownership columns and the tables holding private data. A full rollback after R2 needs Mike's explicit decision to delete those cards (RED: deleting data).
@@ -106,7 +107,7 @@
 - Applies cleanly to a staging copy; a second run is a no-op (guards); VERIFY output matches the expected column, constraint, index, policy and grant lists exactly.
 - R1 restores the 035 policy text exactly. **R2 is rehearsed on staging with populated data** (private cards in every state, tasks, turns, a deleted-conversation tombstone): afterwards no private card is visible to another member or a platform admin, through the API or RLS.
 - Existing rows keep their ids; `/v1/assistant/chat` works unchanged against the migrated schema.
-- An `authenticated` client: can't select from any new table; sees a conversation card only as its owner; sees legacy cards exactly as before; a platform admin who isn't the owner can't see a conversation card. `anon` sees nothing.
+- An `authenticated` client: can't select, insert, update or delete on `assistant_conversations` or `assistant_messages` (its own rows included: the API is the only path), nor on any new table; sees a conversation card only as its owner; sees legacy cards exactly as before; a platform admin who isn't the owner can't see a conversation card. `anon` sees nothing.
 
 **Completion evidence (1a)** the Postgres pytest run; `audits/047-STAGING-REHEARSAL.md` with PRE, apply, VERIFY, R1 on an empty copy and R2 on a populated copy; `audits/047-PROD-RUNBOOK.md` output from production.
 
@@ -289,7 +290,7 @@ v4 written after Codex packet review 3 used the third repair cycle. Mike (2 Dec 
 
 | Finding | Answer |
 |---|---|
-| 1 P1 deletion vs card privacy | privacy rests on `owner_user_id` (never cleared); conversations become tombstones, never hard-deleted (FKs RESTRICT); policy and check rewritten; tests after deletion and R2 |
+| 1 P1 deletion vs card privacy | privacy rests on `owner_user_id` (never cleared); conversations become tombstones, never hard-deleted (FKs NO ACTION, checked at statement end so a business deletion still cascades); policy and check rewritten; tests after deletion and R2 |
 | 2 P1 repeated target | `target_key`, one committed write per target per turn (code + partial unique index); tests with changed bodies across rounds and fallback |
 | 3 P1 pence ceiling | §3.2: every chargeable call (authorise, rounds, title, summary, nested) through a turn wrapper; bounded inputs; admission fenced per attempt; `assistant_turn_charges` attribution; ledger failure kept; crash settles at the full reservation; `settled_at` exactly once; `uk_date` stored |
 | 4 P1 deletion vs approval | §3.6 barrier `deleting_at`, checked under a row lock by turn claims, approval claims, edits and dismissals; deletion takes FOR UPDATE; turn `deadline_at` 3 min; deterministic race tests |
