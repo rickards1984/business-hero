@@ -1,6 +1,6 @@
-# MSG-1: the messenger core (v3, packet)
+# MSG-1: the messenger core (v4, packet)
 
-**ID** MSG-1, split into **MSG-1a** (migration 047), **MSG-1b** (the turn engine) and **MSG-1c** (the `/m` chat screen and the beta gate). Design: `docs/MSG-1-DESIGN.md` §4.1, §4.2, §5.1–§5.4, §5.9 (the beta cap only), §5.14, §6, §11 (accepted by Mike 27 Nov 2026). v2 answered Codex packet review 1, v3 answers packet review 2 (`audits/MSG-1-CODEX-PACKET-REVIEW-{1,2}.md`); §8 maps each finding.
+**ID** MSG-1, split into **MSG-1a** (migration 047), **MSG-1b** (the turn engine) and **MSG-1c** (the `/m` chat screen and the beta gate). Design: `docs/MSG-1-DESIGN.md` §4.1, §4.2, §5.1–§5.4, §5.9 (the beta cap only), §5.14, §6, §11 (accepted by Mike 27 Nov 2026). v2 answered Codex packet review 1, v3 answered packet review 2, v4 answers packet review 3 (`audits/MSG-1-CODEX-PACKET-REVIEW-{1,2,3}.md`); §8 maps each finding.
 **Goal** An owner opens `/m` on their phone and talks to Aria as a colleague: replies stream in, she reads the business's data through tools, prepares cards for anything outward, adds tasks they ask for, and nothing happens that the owner's own message didn't ask for.
 **North Star** P3 (one Aria), P4 (owner consent), P7 (the router), §8 (figures grounded).
 **Dependencies** MSG-0 (merged, #124), MSG-2a (merged, #125), 046 on production. 1b is switched on only after 047 is verified on production; 1c needs 1b.
@@ -66,10 +66,11 @@
 | | `kind` | text NOT NULL CHECK IN ('authorise','round','title','summary','nested') |
 | | `seq` | int NOT NULL; UNIQUE (turn_id, seq) |
 | | `provider`, `model` | text NOT NULL |
-| | `input_tokens`, `output_tokens` | int NOT NULL CHECK ≥ 0 |
-| | `estimated` | boolean NOT NULL |
-| | `pence` | numeric(10,4) NOT NULL CHECK ≥ 0 |
-| | `ledger_recorded` | boolean NOT NULL |
+| | `input_tokens`, `output_tokens` | int NULL CHECK ≥ 0 |
+| | `estimated` | boolean NULL |
+| | `worst_pence` | numeric(10,4) NOT NULL CHECK ≥ 0 (registered before dispatch) |
+| | `pence` | numeric(10,4) NULL (actual; NULL while the attempt is outstanding) |
+| | `state` | text NOT NULL DEFAULT 'pending' CHECK IN ('pending','completed','failed') |
 | `assistant_tool_calls` | `business_id` | uuid NOT NULL → businesses |
 | | `turn_id` | uuid NULL → assistant_turns; `job_id` uuid NULL (MSG-10); CHECK num_nonnulls(turn_id, job_id) = 1 |
 | | `round`, `sequence` | int NOT NULL |
@@ -125,6 +126,7 @@ All require: a signed-in user, active membership of the conversation's business 
 - `POST /v1/messenger/conversations/{id}/turns` `{client_turn_id, text}` → **Server-Sent Events** (§3.5).
 - `POST /v1/messenger/turns/{id}/cancel`.
 - `POST /v1/messenger/tasks/{id}/undo`.
+- **Legacy writes into messenger conversations are refused:** `/v1/assistant/chat` (`process_chat_message`) refuses, with 409 "Open this conversation in the messenger", any conversation whose `origin = 'messenger'`, and with 404 any conversation with `deleting_at` or `deleted_at` set. The check runs in the same transaction that saves the owner's message (`assistant_chat.py:839`), under `SELECT … FOR SHARE` on the conversation row, so it serialises with deletion's `FOR UPDATE`: a legacy request in flight either saved before the barrier (and its later writes are then refused by the same check at reply save and at card proposal) or sees the barrier. Cards proposed by the legacy endpoint come only from legacy conversations and stay business-wide, as today. Tests: an owner passing their messenger conversation id to `/v1/assistant/chat` (refused, no message, no card); a tombstoned conversation (refused, not resurrected); a legacy request racing deletion.
 - **Legacy path:** `resolve_conversation` and `load_conversation_history` lose the platform-admin branch for **every** conversation (the design makes conversations private to their user; support access would be a separate, audited ticket). Test: a platform admin passing another user's conversation id (legacy and messenger origin) to `/v1/assistant/chat` gets 403 and no history.
 
 ### 3.2 Admission and the beta cap (design §5.9 "hard daily credit cap per business")
@@ -134,15 +136,16 @@ Credits follow §5.9's units: a turn costs **1 credit** (plus 3 per draft quote 
 **Every model call a turn can cause is bounded and attributed.** The chargeable calls are: the authorisation call; each round attempt; the title (first reply only); the running summary (when history passes 20 messages); and nested calls inside tools (`draft_email_reply` calls `ai_text.complete`, `assistant_tools.py:2905`). All of them go through a turn-scoped wrapper that:
 - **bounds input:** history ≤ 20 messages, each truncated to 4,000 characters; summary ≤ 4,000; each tool result truncated to 8,000 characters before it enters the transcript; at most 5 tool calls per round and 6 rounds; nested calls have fixed `max_tokens`. So every attempt's worst case (`ai_chat._worst` on the bounded input, at the most expensive model in its chain) is a fixed number computed in code;
 - **fences admission:** before each attempt, one transaction locks the turn row, checks the lease (§3.4) and that `sum(charges) + this attempt's worst case ≤ reserved_pence`; otherwise no attempt starts and the turn ends with "I've reached my limit for this one; ask me again in a moment";
-- **attributes:** after each attempt, inserts an `assistant_turn_charges` row (kind, seq, provider, model, tokens, `estimated`, pence) and calls the existing ledger (`ai_chat._record`, with `purpose = "messenger:<turn id>"`), storing whether the ledger write succeeded (`ledger_recorded`). A ledger failure never loses the charge: the turn's row is the record and a nightly reconciliation re-sends unrecorded rows.
+- **registers every attempt before dispatch:** in the admission transaction above, inserts an `assistant_turn_charges` row `pending` with its `worst_pence`; after the attempt, updates it to `completed` or `failed` with tokens and actual `pence`. A thread that outlives cancellation updates its own row later; nothing else depends on it.
+- **one accounting owner for the platform ledger:** the existing paths keep recording platform cost exactly as today, once per attempt (`ai_chat.turn_stream`'s own `_record`, `ai_chat.py:867`; `ai_text` under `profit_guard` for nested calls). The turn wrapper **never** calls `_record` and there is no reconciliation job, so nothing can be counted twice. `assistant_turn_charges` is only the turn's admission accounting against the beta cap, with `purpose = "messenger:<turn id>"` on the ledger rows for tracing.
 
 **Admission, at claim, one transaction:** `INSERT … ON CONFLICT DO NOTHING` then `SELECT … FOR UPDATE` on `messenger_daily_usage` (business, UK date); refuse 429 ("Aria has reached today's limit for the beta") if `credits_reserved + credits_used + 1 > credit_cap` or `pence_reserved + pence_used + turn_ceiling > pence_cap`; else add 1 credit and `turn_ceiling` (the sum of every possible attempt's worst case, two attempts each) to the reserved columns, insert the turn with `uk_date` and the reservation. A replayed `client_turn_id` finds the existing turn and reserves nothing.
 
-**Settlement, exactly once:** one transaction locks the turn and the usage row, and runs only if `settled_at IS NULL`: releases the turn's reservation, adds credits used (1 if any round attempt completed, else 0) and pence used, and sets `settled_at`. On a normal end, pence used = `sum(charges)`. **On a crash (sweeper) it is the full reservation** (conservative: the worker may still have been billed). Charges that arrive after settlement (a late worker) are still inserted as rows and sent to the ledger, but don't change the settled usage, which already counted the whole reservation.
+**Settlement, exactly once:** one transaction locks the turn and the usage row, and runs only if `settled_at IS NULL`: releases the turn's reservation, adds credits used (1 if any round attempt completed, else 0) and pence used, and sets `settled_at`. On **every** ending (done, failed, cancelled, deadline, deletion, sweeper), pence used = the actual `pence` of `completed`/`failed` charge rows **plus the `worst_pence` of every row still `pending`** (an attempt whose thread may still be running and billing). A crash with no rows written settles at the full reservation. A charge row completed after settlement updates only itself; the settled usage already counted its worst case, so the cap is never under-counted.
 
 **Caps** (beta settings in code, per business): `credit_cap` 150 a day, `pence_cap` 300p (£3) a day. **Mike confirms both** before 1b merges, with the measured `turn_ceiling` in front of him; MSG-3 replaces them with real allowances.
 
-Tests: two simultaneous claims at cap − 1 (one wins); a replay doesn't reserve twice; rollover at UK midnight (BST and GMT), a turn crossing midnight settling to its `uk_date`; an attempt refused when the reservation would be exceeded; a nested `draft_email_reply` call charged to the turn; a ledger write failure (charge row kept, `ledger_recorded` false); a crash during billing; a late charge after the sweep; settlement run twice (second is a no-op).
+Tests: two simultaneous claims at cap − 1 (one wins); a replay doesn't reserve twice; rollover at UK midnight (BST and GMT), a turn crossing midnight settling to its `uk_date`; an attempt refused when the reservation would be exceeded; a nested `draft_email_reply` call charged to the turn; cancellation while a provider thread is still running, its charge arriving after settlement, then another admission at the cap (refused correctly: the outstanding attempt was counted at its worst case); the platform ledger written exactly once per attempt (no wrapper `_record`, a crash after the ledger commit doesn't cause a second write); a crash during billing; settlement run twice (second is a no-op).
 
 ### 3.3 The turn authorisation
 
@@ -176,7 +179,7 @@ For each completed tool call in a round's returned `reply.tool_calls` (MSG-0 ret
 5. Only after commit is the result appended to the transcript (`assistant_turn_rounds`) and given to the model.
 - **Deadline:** a turn's `deadline_at` is claim + 3 minutes; after it, no new attempt or tool call starts and the turn ends `failed` ("That took too long").
 - **Lease:** the claiming worker sets `lease_token` (random) and `lease_expires_at` = now + 60 s, and renews every 15 s with the heartbeat (a renewal that finds a different token stops the worker).
-- **Sweeper** (every 30 s): in one transaction per turn, `SELECT … FOR UPDATE` turns `claimed|running` with `lease_expires_at` < now; set `state = 'unknown'`, clear `lease_token`, settle (§3.2). Because every write checks the token under the same row lock, a paused worker that resumes after the sweep can't commit anything, nor after another turn starts in the conversation.
+- **Sweeper** (every 30 s): in one transaction per turn, `SELECT … FOR UPDATE` turns `claimed|running` with `lease_expires_at` < now **or `deadline_at` < now** (a worker that keeps heartbeating past its deadline is still stopped); set `state = 'unknown'`, clear `lease_token`, settle (§3.2). Because every write checks the token under the same row lock, a paused worker that resumes after the sweep can't commit anything, nor after another turn starts in the conversation.
 - **Transcript and fallback:** each attempt's content and returned tool calls are stored in `assistant_turn_rounds` (completed or failed). If an attempt fails **before any tool call of the turn committed**, the next provider starts the round afresh (text discarded, `attempt_failed` sent). If it fails after, the next provider continues from the stored transcript (owner message, stored assistant tool-call messages with their provider call ids, stored results). A re-issued call with the same canonical arguments hits the duplicate lookup; anything new is checked against `resolved` and the per-target rule.
 
 ### 3.5 Streaming (SSE) and cancellation
@@ -193,9 +196,9 @@ The **barrier** is `assistant_conversations.deleting_at`, and every path that ca
 - every card approval claim for a card with a `conversation_id` (`aria_actions.approve` and the batch path, `aria_actions.py:628`, `:812`): in the same transaction as the `proposed → executing` update, `SELECT … FROM assistant_conversations WHERE id = :c FOR SHARE` and refuse with "This conversation was deleted" if `deleting_at` is set;
 - card edits and dismissals the same way.
 
-Deletion, in order: (1) one transaction takes `FOR UPDATE` on the conversation row (so it waits for any approval claim or turn claim in flight, and any started after it see the barrier) and sets `deleting_at`; (2) cancels the running turn (§3.5) and waits until it is terminal or its `deadline_at` passes, after which the sweeper's fence makes any late write fail; (3) expires every `proposed` card of the conversation; a card already `executing` (its claim won before the barrier) finishes under its existing claim; (4) deletes the messages and turn content (rounds, tool-call arguments and results), clears `title` and `summary`, and sets `deleted_at`: the conversation row stays as a **tombstone** so cards and tasks keep their reference and their owner. Cards stay private to `owner_user_id`; tasks stay the business's.
+Deletion, in order: (1) one transaction takes `FOR UPDATE` on the conversation row (so it waits for any approval claim or turn claim in flight, and any started after it see the barrier) and sets `deleting_at`; (2) **terminates the running turn explicitly**: one transaction locks the turn row `FOR UPDATE` (so it waits for any tool commit in progress, which holds the same lock), sets `state = 'cancelled'`, clears `lease_token` and settles (§3.2). From that commit on, every tool commit and attempt admission of the old worker fails its fence check, however long it keeps heartbeating (a renewal that finds no token stops the worker). Purging starts only after this transaction commits; (3) expires every `proposed` card of the conversation; a card already `executing` (its claim won before the barrier) finishes under its existing claim; (4) deletes the messages and turn content (rounds, tool-call arguments and results), clears `title` and `summary`, and sets `deleted_at`: the conversation row stays as a **tombstone** so cards and tasks keep their reference and their owner. Cards stay private to `owner_user_id`; tasks stay the business's.
 
-Tests (deterministic, with barriers in the test harness): delete during a running tool; delete racing an approval tap (tap first → the send completes; delete first → the tap is refused); delete racing a cancel; a late worker write after deletion refused by the fence; after deletion, every card state invisible to other members via API and RLS.
+Tests (deterministic, with barriers in the test harness): delete during a running tool; a worker that keeps heartbeating past its deadline and resumes after deletion (every write refused); delete racing an approval tap (tap first → the send completes; delete first → the tap is refused); delete racing a cancel; a late worker write after deletion refused by the fence; after deletion, every card state invisible to other members via API and RLS.
 
 ### 3.7 Cards, messages and tasks
 
@@ -263,7 +266,7 @@ Read tools (including §3.8a's); `send_email` and `send_invoice_chase` and `crea
 
 ## 7 · Status
 
-v3 proposed; awaiting Codex packet review 3 (the third and last repair cycle before escalation to Mike).
+v4 written after Codex packet review 3 used the third repair cycle. **Escalated to Mike:** a fourth review needs his go-ahead (AGENTS.md).
 
 ## 8 · Codex packet review 1: where each finding is answered
 
@@ -296,3 +299,12 @@ v3 proposed; awaiting Codex packet review 3 (the third and last repair cycle bef
 | 8 P2 read tools for new data | §3.8a three scoped read tools with tests |
 | 9 P2 drafts lost on reload | §4: non-extractable key persisted per user + business; reload and restart tests |
 | 11 (rest) completion evidence | per sub-ticket fields in §2, §3.10 and §4 |
+
+### Codex packet review 3
+
+| Finding | Answer |
+|---|---|
+| 1 P1 cancellation releases money still being spent | attempts registered `pending` with `worst_pence` before dispatch; every ending settles outstanding attempts at their worst case |
+| 2 P1 ledger double-count | one accounting owner: the existing `_record` paths only; the wrapper never writes the ledger; no reconciliation job |
+| 3 P1 deletion deadline not a fence | deletion terminates the turn under its row lock and clears the token before purging; the sweeper also sweeps past-deadline turns |
+| 4 P1 legacy writes into messenger conversations | `/v1/assistant/chat` refuses messenger-origin and deleted conversations under a FOR SHARE lock; race and resurrection tests |
