@@ -12,10 +12,12 @@ parts AS (SELECT rel.t, rel.cols IS NULL AS is_new, rel.oid IS NULL AS absent, c
   rel.relrowsecurity::text || '/' || rel.relforcerowsecurity::text,
   (SELECT string_agg(g.who || ':' || g.privs, ',' ORDER BY g.who)
      FROM (SELECT CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END AS who,
-                  string_agg(x.privilege_type, '/' ORDER BY x.privilege_type) AS privs
+                  string_agg(x.privilege_type || CASE WHEN x.is_grantable THEN '*' ELSE '' END, '/'
+                             ORDER BY x.privilege_type) AS privs
              FROM aclexplode(rel.relacl) x
-            WHERE x.privilege_type <> 'MAINTAIN' AND x.grantee <> rel.relowner
-              AND (rel.cols IS NULL OR x.grantee = 0 OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated'))
+            WHERE (x.privilege_type <> 'MAINTAIN' OR x.grantee = 0 OR x.is_grantable) AND x.grantee <> rel.relowner
+              AND (rel.cols IS NULL OR x.grantee = 0
+                   OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated', 'service_role'))
             GROUP BY 1) g),
   (SELECT count(*) FROM pg_attribute a, aclexplode(a.attacl) x
     WHERE a.attrelid = rel.oid AND (rel.cols IS NULL OR x.grantee = 0 OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated')))::text,

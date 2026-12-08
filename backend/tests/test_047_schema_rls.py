@@ -1329,3 +1329,40 @@ def test_r2_rehearsal_script_runs_r2_verbatim_and_reports_ok(db):
         with pytest.raises(psycopg2.errors.RaiseException) as exc:
             db.execute(script)
         assert "047 R2 REHEARSAL OK:" in str(exc.value), str(exc.value)
+
+
+# ------------------------------------------------------------------------------- Codex code review 2 ---
+
+def pg17(cur):
+    cur.execute("SELECT current_setting('server_version_num')::int >= 170000")
+    return cur.fetchone()[0]
+
+
+def test_backend_grants_on_existing_tables_are_part_of_the_post_state(db):
+    db.execute("REVOKE DELETE ON public.aria_actions FROM service_role")
+    db.execute(runbook_block("## STEP 2 — VERIFY"))
+    row = dict(zip([d[0] for d in db.description], db.fetchone()))
+    assert row["all_ok"] is False and row["tables_as_expected"] == 4
+    with savepoint(db):
+        with pytest.raises(psycopg2.errors.RaiseException) as exc:
+            run_file(db, FORWARD)
+        assert "047 PRE: drift on aria_actions" in str(exc.value)
+
+
+@pytest.mark.parametrize("baseline, table", [
+    ("GRANT MAINTAIN ON public.assistant_messages TO PUBLIC", "assistant_messages"),
+    ("GRANT SELECT ON public.assistant_conversations TO anon WITH GRANT OPTION", "assistant_conversations"),
+    ("GRANT MAINTAIN ON public.assistant_messages TO authenticated WITH GRANT OPTION", "assistant_messages"),
+    ("REVOKE INSERT ON public.tasks FROM service_role", "tasks"),
+])
+def test_pre_check_refuses_baselines_r1_could_not_restore(db, world, baseline, table):
+    """PUBLIC MAINTAIN, grant options and changed backend grants are refused before 047 changes anything."""
+    if "MAINTAIN" in baseline and not pg17(db):
+        pytest.skip("MAINTAIN exists from PostgreSQL 17")
+    clear_messenger_rows(db)
+    run_file(db, R1)
+    db.execute(baseline)
+    with savepoint(db):
+        with pytest.raises(psycopg2.errors.RaiseException) as exc:
+            run_file(db, FORWARD)
+        assert f"047 PRE: drift on {table}" in str(exc.value)

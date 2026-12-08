@@ -55,10 +55,12 @@ WITH f AS (
     rel.relrowsecurity::text || '/' || rel.relforcerowsecurity::text,
     (SELECT string_agg(g.who || ':' || g.privs, ',' ORDER BY g.who)
        FROM (SELECT CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END AS who,
-                    string_agg(x.privilege_type, '/' ORDER BY x.privilege_type) AS privs
+                    string_agg(x.privilege_type || CASE WHEN x.is_grantable THEN '*' ELSE '' END, '/'
+                               ORDER BY x.privilege_type) AS privs
                FROM aclexplode(rel.relacl) x
-              WHERE x.privilege_type <> 'MAINTAIN' AND x.grantee <> rel.relowner
-                AND (rel.cols IS NULL OR x.grantee = 0 OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated'))
+              WHERE (x.privilege_type <> 'MAINTAIN' OR x.grantee = 0 OR x.is_grantable) AND x.grantee <> rel.relowner
+                AND (rel.cols IS NULL OR x.grantee = 0
+                     OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated', 'service_role'))
               GROUP BY 1) g),
     (SELECT count(*) FROM pg_attribute a, aclexplode(a.attacl) x
       WHERE a.attrelid = rel.oid AND (rel.cols IS NULL OR x.grantee = 0 OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated')))::text,
@@ -87,11 +89,11 @@ WITH f AS (
   SELECT 'new_tables', md5(string_agg(t || '=' || CASE WHEN absent THEN 'absent' ELSE body END, ' ; ' ORDER BY t))
     FROM parts WHERE is_new
 ), e(item, pre, post) AS (VALUES
-  ('aria_actions', '2d315b510d061534ffee57d70b344ab8', '9016aabf0adaf5056e3da8d1ca6b51a9'),
-  ('assistant_conversations', '860b0f7df415b54d73a0d3cb01238a52', '0ec0df3da735d8f840a267aacfb83086'),
-  ('assistant_messages', '55145ee1e05ea8ab28cf80225ddf4b73', 'b861b9ad2a72e5b12c7f926ceac9b2cf'),
+  ('aria_actions', '17f1f8efe55b3c96c453fd60ff1d48aa', 'b1573fd73c30cb126fd59fcd80d8ffdd'),
+  ('assistant_conversations', '2682803e76aae7b204a0b986387a3e36', '0cf55f45f13fb79a88cd0d9d9bc6ac08'),
+  ('assistant_messages', '4404f01ec6d2298ce80d1ad40af8eed0', '0d81d22d4b12f031d8cc39c4c28a9f87'),
   ('new_tables', '9d91517e622ef2b31d5d68c8a6f07259', '395fea6f77bcf29c0195ded69d6f0bef'),
-  ('tasks', 'cfff4f6b81d4b2b1b6a4b257c352d9e3', '03c5ab3ac7ff7b98fa742089417b4db4'))
+  ('tasks', '75afd83c43bac1539abdadc03026d5cc', '63bee1979f077ece61876bdf8bb12501'))
 SELECT e.item,
        CASE WHEN f.fp = e.pre THEN 'ready' WHEN f.fp = e.post THEN 'already applied' ELSE 'DRIFT' END AS state,
        f.fp, current_setting('server_version') AS postgres
@@ -202,10 +204,12 @@ WITH f AS (
     rel.relrowsecurity::text || '/' || rel.relforcerowsecurity::text,
     (SELECT string_agg(g.who || ':' || g.privs, ',' ORDER BY g.who)
        FROM (SELECT CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END AS who,
-                    string_agg(x.privilege_type, '/' ORDER BY x.privilege_type) AS privs
+                    string_agg(x.privilege_type || CASE WHEN x.is_grantable THEN '*' ELSE '' END, '/'
+                               ORDER BY x.privilege_type) AS privs
                FROM aclexplode(rel.relacl) x
-              WHERE x.privilege_type <> 'MAINTAIN' AND x.grantee <> rel.relowner
-                AND (rel.cols IS NULL OR x.grantee = 0 OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated'))
+              WHERE (x.privilege_type <> 'MAINTAIN' OR x.grantee = 0 OR x.is_grantable) AND x.grantee <> rel.relowner
+                AND (rel.cols IS NULL OR x.grantee = 0
+                     OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated', 'service_role'))
               GROUP BY 1) g),
     (SELECT count(*) FROM pg_attribute a, aclexplode(a.attacl) x
       WHERE a.attrelid = rel.oid AND (rel.cols IS NULL OR x.grantee = 0 OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated')))::text,
@@ -234,11 +238,11 @@ WITH f AS (
   SELECT 'new_tables', md5(string_agg(t || '=' || CASE WHEN absent THEN 'absent' ELSE body END, ' ; ' ORDER BY t))
     FROM parts WHERE is_new
 ), e(item, post) AS (VALUES
-  ('aria_actions', '9016aabf0adaf5056e3da8d1ca6b51a9'),
-  ('assistant_conversations', '0ec0df3da735d8f840a267aacfb83086'),
-  ('assistant_messages', 'b861b9ad2a72e5b12c7f926ceac9b2cf'),
+  ('aria_actions', 'b1573fd73c30cb126fd59fcd80d8ffdd'),
+  ('assistant_conversations', '0cf55f45f13fb79a88cd0d9d9bc6ac08'),
+  ('assistant_messages', '0d81d22d4b12f031d8cc39c4c28a9f87'),
   ('new_tables', '395fea6f77bcf29c0195ded69d6f0bef'),
-  ('tasks', '03c5ab3ac7ff7b98fa742089417b4db4')),
+  ('tasks', '63bee1979f077ece61876bdf8bb12501')),
 chk AS (SELECT
   (SELECT count(*) FROM e JOIN f USING (item) WHERE f.fp = e.post) AS tables_as_expected,
   (SELECT count(*) FROM pg_class c, aclexplode(c.relacl) x
