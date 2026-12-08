@@ -17,7 +17,7 @@
 **Rehearsed locally**, 8 Dec 2026, on the PostgreSQL harness (`scripts/rls-local.sh up` saves the pre-047 catalog, then applies 047):
 - `test_047_schema_rls.py`: **212 passed**;
 - every RLS and tenant suite: 647 passed;
-- STEP 0 reads `ready` before, `already applied` after, and `DRIFT` on the right table when a grant is added;
+- STEP 0 reads `ready` before, `already applied` after, and `DRIFT` on the right table when something differs;
 - VERIFY returns `all_ok = true`;
 - the R2 rehearsal returns `047 R2 REHEARSAL OK` and leaves nothing behind.
 
@@ -41,43 +41,77 @@
 
 ```sql
 WITH f AS (
-  SELECT c.relname AS table_name, md5(
-    c.relrowsecurity::text || '/' || c.relforcerowsecurity::text || '#' ||
-    coalesce((SELECT string_agg(r.rolname || ':' || x.privilege_type, ',' ORDER BY r.rolname, x.privilege_type)
-                FROM aclexplode(c.relacl) x JOIN pg_roles r ON r.oid = x.grantee
-               WHERE r.rolname IN ('anon', 'authenticated') AND x.privilege_type <> 'MAINTAIN'), '') || '#' ||
-    (SELECT count(*) FROM pg_attribute a, aclexplode(a.attacl) x JOIN pg_roles r ON r.oid = x.grantee
-      WHERE a.attrelid = c.oid AND r.rolname IN ('anon', 'authenticated'))::text || '#' ||
-    coalesce((SELECT string_agg(p.policyname || '|' || p.permissive || '|' || p.cmd || '|' || p.roles::text || '|'
-                     || coalesce(regexp_replace(p.qual, '\s+', '', 'g'), '-') || '|'
-                     || coalesce(regexp_replace(p.with_check, '\s+', '', 'g'), '-'), ';' ORDER BY p.policyname)
-                FROM pg_policies p WHERE p.schemaname = 'public' AND p.tablename = c.relname), '')) AS fp
-  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public'
-  WHERE c.relname IN ('assistant_conversations', 'assistant_messages', 'aria_actions', 'tasks') AND c.relkind = 'r'),
-e(table_name, pre, post) AS (VALUES
-  ('aria_actions', 'fad13656168900a19b209cc0bbe665ee', '3a22d111fae66b32d0073b397f06ab4a'),
-  ('assistant_conversations', 'eaaa964c885e15fc380c08f3d9dd755a', 'f2761f6a8658aeba5ddcbedbe77e9fb3'),
-  ('assistant_messages', '9acdef5cf0df4b879043b5c8d5f3cac4', '5e30cfca6af29f7f09b9354edbb0b704'),
-  ('tasks', 'ecb9cd722ea92d2327252dde565a132b', 'ecb9cd722ea92d2327252dde565a132b'))
-SELECT e.table_name,
-       CASE WHEN to_regclass('public.assistant_turns') IS NULL AND f.fp = e.pre THEN 'ready'
-            WHEN to_regclass('public.assistant_turns') IS NOT NULL AND f.fp = e.post THEN 'already applied'
-            ELSE 'DRIFT' END AS state,
-       (SELECT reltuples::bigint FROM pg_class WHERE oid = to_regclass('public.' || e.table_name)) AS approx_rows,
-       f.fp
-FROM e LEFT JOIN f USING (table_name) ORDER BY 1;
+  WITH spec(t, cols) AS (VALUES
+    ('assistant_conversations', ARRAY['title', 'pinned', 'archived_at', 'last_message_at', 'kind', 'origin', 'summary',
+                                      'summary_sources', 'summary_through', 'deleting_at', 'deleted_at']),
+    ('assistant_messages', ARRAY['kind', 'payload', 'turn_id']),
+    ('aria_actions', ARRAY['owner_user_id', 'conversation_id', 'operation_key', 'created_via']),
+    ('tasks', ARRAY['created_by_user_id', 'conversation_id', 'operation_key', 'created_via']),
+    ('assistant_turns', NULL::text[]), ('assistant_turn_rounds', NULL), ('assistant_turn_charges', NULL),
+    ('assistant_tool_calls', NULL), ('messenger_daily_usage', NULL)),
+  rel AS (SELECT s.t, s.cols, c.oid, c.relowner, c.relrowsecurity, c.relforcerowsecurity, c.relacl
+            FROM spec s LEFT JOIN pg_class c ON c.oid = to_regclass('public.' || s.t)),
+  parts AS (SELECT rel.t, rel.cols IS NULL AS is_new, rel.oid IS NULL AS absent, concat_ws(' # ',
+    rel.relrowsecurity::text || '/' || rel.relforcerowsecurity::text,
+    (SELECT string_agg(g.who || ':' || g.privs, ',' ORDER BY g.who)
+       FROM (SELECT CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END AS who,
+                    string_agg(x.privilege_type, '/' ORDER BY x.privilege_type) AS privs
+               FROM aclexplode(rel.relacl) x
+              WHERE x.privilege_type <> 'MAINTAIN' AND x.grantee <> rel.relowner
+                AND (rel.cols IS NULL OR x.grantee = 0 OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated'))
+              GROUP BY 1) g),
+    (SELECT count(*) FROM pg_attribute a, aclexplode(a.attacl) x
+      WHERE a.attrelid = rel.oid AND (rel.cols IS NULL OR x.grantee = 0 OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated')))::text,
+    (SELECT string_agg(p.policyname || '|' || p.permissive || '|' || p.cmd || '|' || p.roles::text || '|'
+                       || coalesce(regexp_replace(p.qual, '\s+', '', 'g'), '-') || '|'
+                       || coalesce(regexp_replace(p.with_check, '\s+', '', 'g'), '-'), ';' ORDER BY p.policyname)
+       FROM pg_policies p WHERE p.schemaname = 'public' AND p.tablename = rel.t),
+    (SELECT string_agg(a.attname || ':' || format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull::text || ':'
+                       || coalesce(pg_get_expr(d.adbin, d.adrelid), '-'), ',' ORDER BY a.attname)
+       FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+      WHERE a.attrelid = rel.oid AND a.attnum > 0 AND NOT a.attisdropped
+        AND (rel.cols IS NULL OR a.attname = ANY (rel.cols))),
+    (SELECT string_agg(k.conname || ':' || pg_get_constraintdef(k.oid) || ':' || k.convalidated::text, ',' ORDER BY k.conname)
+       FROM pg_constraint k
+      WHERE k.conrelid = rel.oid
+        AND (rel.cols IS NULL OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = k.conrelid
+                                            AND a.attnum = ANY (k.conkey) AND a.attname = ANY (rel.cols)))),
+    (SELECT string_agg(i.relname || ':' || pg_get_indexdef(i.oid), ',' ORDER BY i.relname)
+       FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid
+      WHERE x.indrelid = rel.oid
+        AND (rel.cols IS NULL OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = x.indrelid
+                                            AND a.attnum = ANY (x.indkey::int2[]) AND a.attname = ANY (rel.cols))))
+    ) AS body FROM rel)
+  SELECT t AS item, md5(body) AS fp FROM parts WHERE NOT is_new AND NOT absent
+  UNION ALL
+  SELECT 'new_tables', md5(string_agg(t || '=' || CASE WHEN absent THEN 'absent' ELSE body END, ' ; ' ORDER BY t))
+    FROM parts WHERE is_new
+), e(item, pre, post) AS (VALUES
+  ('aria_actions', '2d315b510d061534ffee57d70b344ab8', '9016aabf0adaf5056e3da8d1ca6b51a9'),
+  ('assistant_conversations', '860b0f7df415b54d73a0d3cb01238a52', '0ec0df3da735d8f840a267aacfb83086'),
+  ('assistant_messages', '55145ee1e05ea8ab28cf80225ddf4b73', 'b861b9ad2a72e5b12c7f926ceac9b2cf'),
+  ('new_tables', '9d91517e622ef2b31d5d68c8a6f07259', '395fea6f77bcf29c0195ded69d6f0bef'),
+  ('tasks', 'cfff4f6b81d4b2b1b6a4b257c352d9e3', '03c5ab3ac7ff7b98fa742089417b4db4'))
+SELECT e.item,
+       CASE WHEN f.fp = e.pre THEN 'ready' WHEN f.fp = e.post THEN 'already applied' ELSE 'DRIFT' END AS state,
+       f.fp, current_setting('server_version') AS postgres
+  FROM e LEFT JOIN f USING (item) ORDER BY 1;
 ```
 
-**EXPECT:** four rows. `state` is **ready** on every row.
+**EXPECT:** five rows (the four tables 047 changes, and `new_tables`). `state` is **ready** on every row.
 
-**STOP IF:** any row says **DRIFT** or has an empty `fp`, or any row says `already applied` when you haven't run STEP 1. Send me the four rows: the `fp` column tells me exactly what differs.
+**STOP IF:** any row says **DRIFT** or has an empty `fp`, or any row says `already applied` when you haven't run STEP 1. Send me the five rows. Each `fp` is a fingerprint of that table's security settings, plus whatever 047 adds to it, so I can tell exactly where the difference is.
 
 ---
 
 ## STEP 0b — Read-only before-snapshot
 
 ```sql
-SELECT md5(snapshot::text) AS snapshot_md5 FROM (
+SELECT md5(s.snapshot::text) AS snapshot_md5,
+       (SELECT jsonb_object_agg(relname, relacl::text) FROM pg_class
+         WHERE oid IN ('public.assistant_conversations'::regclass, 'public.assistant_messages'::regclass)) AS acl,
+       s.snapshot
+  FROM (
 WITH touched(t) AS (VALUES ('assistant_conversations'), ('assistant_messages'), ('aria_actions'), ('tasks'),
   ('assistant_turns'), ('assistant_turn_rounds'), ('assistant_turn_charges'), ('assistant_tool_calls'),
   ('messenger_daily_usage'))
@@ -119,7 +153,12 @@ SELECT jsonb_build_object(
 ) s;
 ```
 
-**EXPECT:** one 32-character value. **Note it as B.** On staging, the R1 rehearsal must return exactly B again.
+**EXPECT:** one row with three values:
+- `snapshot_md5`: 32 characters. **Note it as B.**
+- `acl`: the two chat tables' exact privileges. **Note it as A.**
+- `snapshot`: the full before-picture of the nine tables. **Copy the whole row to me**, so it's kept with the record.
+
+On staging, the R1 rehearsal must give back exactly B and A.
 
 ---
 
@@ -148,54 +187,82 @@ It's one transaction, so nothing will have changed. Send me the whole error, inc
 ## STEP 2 — VERIFY (read-only)
 
 ```sql
-WITH new_t(t) AS (VALUES ('assistant_turns'), ('assistant_turn_rounds'), ('assistant_turn_charges'),
-                         ('assistant_tool_calls'), ('messenger_daily_usage')),
-     closed_t(t) AS (SELECT t FROM new_t UNION ALL VALUES ('assistant_conversations'), ('assistant_messages')),
-     chk AS (SELECT
-  (SELECT count(*) FROM new_t WHERE to_regclass('public.' || t) IS NOT NULL) AS new_tables,
-  (SELECT count(*) FROM closed_t JOIN pg_class c ON c.oid = to_regclass('public.' || t) WHERE c.relrowsecurity) AS rls_on,
-  (SELECT count(*) FROM information_schema.role_table_grants WHERE table_schema = 'public'
-      AND table_name IN (SELECT t FROM closed_t) AND grantee IN ('anon', 'authenticated')) AS client_grants,
-  (SELECT count(*) FROM information_schema.column_privileges WHERE table_schema = 'public'
-      AND table_name IN (SELECT t FROM closed_t) AND grantee IN ('anon', 'authenticated')) AS client_column_grants,
-  (SELECT count(*) FROM pg_policies WHERE schemaname = 'public' AND tablename IN (SELECT t FROM new_t)) AS new_table_policies,
-  (SELECT string_agg(policyname || ' ' || cmd || ' ' || regexp_replace(qual, '\s+', '', 'g'), '; ' ORDER BY policyname)
-     FROM pg_policies WHERE schemaname = 'public' AND tablename IN ('assistant_conversations', 'assistant_messages')) AS assistant_policies,
-  (SELECT regexp_replace(qual, '\s+', '', 'g') FROM pg_policies WHERE schemaname = 'public'
-      AND tablename = 'aria_actions' AND policyname = 'aria_actions_member_read') AS card_policy,
-  (SELECT count(*) FROM pg_policies WHERE schemaname = 'public' AND tablename = 'aria_actions') AS card_policies,
-  (SELECT count(*) FROM pg_policies WHERE schemaname = 'public' AND tablename = 'tasks') AS task_policies,
-  (SELECT count(*) FROM pg_constraint WHERE conname IN (
-     'assistant_conversations_kind_chk', 'assistant_conversations_origin_chk', 'assistant_conversations_title_len_chk',
-     'assistant_conversations_summary_len_chk', 'assistant_messages_kind_chk', 'assistant_turns_state_chk',
-     'assistant_turns_client_turn_id_len_chk', 'assistant_turns_reserved_credits_chk', 'assistant_turns_reserved_pence_chk',
-     'assistant_turns_settled_credits_chk', 'assistant_turns_settled_chk', 'assistant_turn_rounds_outcome_chk',
-     'assistant_turn_rounds_round_chk', 'assistant_turn_rounds_attempt_chk', 'assistant_turn_charges_kind_chk',
-     'assistant_turn_charges_state_chk', 'assistant_turn_charges_worst_pence_chk', 'assistant_turn_charges_pence_chk',
-     'assistant_turn_charges_tokens_chk', 'assistant_tool_calls_state_chk', 'assistant_tool_calls_owner_chk',
-     'messenger_daily_usage_counters_chk', 'aria_actions_owner_chk') AND convalidated) AS named_checks,
-  (SELECT count(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname IN (
-     'assistant_turns_client_uq', 'assistant_turns_one_active_uq', 'assistant_turn_rounds_attempt_uq',
-     'assistant_turn_charges_seq_uq', 'assistant_tool_calls_operation_key_key', 'assistant_tool_calls_sequence_uq',
-     'assistant_tool_calls_target_uq', 'messenger_daily_usage_pkey', 'aria_actions_operation_key_uq',
-     'tasks_operation_key_uq')) AS named_uniques,
+WITH f AS (
+  WITH spec(t, cols) AS (VALUES
+    ('assistant_conversations', ARRAY['title', 'pinned', 'archived_at', 'last_message_at', 'kind', 'origin', 'summary',
+                                      'summary_sources', 'summary_through', 'deleting_at', 'deleted_at']),
+    ('assistant_messages', ARRAY['kind', 'payload', 'turn_id']),
+    ('aria_actions', ARRAY['owner_user_id', 'conversation_id', 'operation_key', 'created_via']),
+    ('tasks', ARRAY['created_by_user_id', 'conversation_id', 'operation_key', 'created_via']),
+    ('assistant_turns', NULL::text[]), ('assistant_turn_rounds', NULL), ('assistant_turn_charges', NULL),
+    ('assistant_tool_calls', NULL), ('messenger_daily_usage', NULL)),
+  rel AS (SELECT s.t, s.cols, c.oid, c.relowner, c.relrowsecurity, c.relforcerowsecurity, c.relacl
+            FROM spec s LEFT JOIN pg_class c ON c.oid = to_regclass('public.' || s.t)),
+  parts AS (SELECT rel.t, rel.cols IS NULL AS is_new, rel.oid IS NULL AS absent, concat_ws(' # ',
+    rel.relrowsecurity::text || '/' || rel.relforcerowsecurity::text,
+    (SELECT string_agg(g.who || ':' || g.privs, ',' ORDER BY g.who)
+       FROM (SELECT CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END AS who,
+                    string_agg(x.privilege_type, '/' ORDER BY x.privilege_type) AS privs
+               FROM aclexplode(rel.relacl) x
+              WHERE x.privilege_type <> 'MAINTAIN' AND x.grantee <> rel.relowner
+                AND (rel.cols IS NULL OR x.grantee = 0 OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated'))
+              GROUP BY 1) g),
+    (SELECT count(*) FROM pg_attribute a, aclexplode(a.attacl) x
+      WHERE a.attrelid = rel.oid AND (rel.cols IS NULL OR x.grantee = 0 OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated')))::text,
+    (SELECT string_agg(p.policyname || '|' || p.permissive || '|' || p.cmd || '|' || p.roles::text || '|'
+                       || coalesce(regexp_replace(p.qual, '\s+', '', 'g'), '-') || '|'
+                       || coalesce(regexp_replace(p.with_check, '\s+', '', 'g'), '-'), ';' ORDER BY p.policyname)
+       FROM pg_policies p WHERE p.schemaname = 'public' AND p.tablename = rel.t),
+    (SELECT string_agg(a.attname || ':' || format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull::text || ':'
+                       || coalesce(pg_get_expr(d.adbin, d.adrelid), '-'), ',' ORDER BY a.attname)
+       FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+      WHERE a.attrelid = rel.oid AND a.attnum > 0 AND NOT a.attisdropped
+        AND (rel.cols IS NULL OR a.attname = ANY (rel.cols))),
+    (SELECT string_agg(k.conname || ':' || pg_get_constraintdef(k.oid) || ':' || k.convalidated::text, ',' ORDER BY k.conname)
+       FROM pg_constraint k
+      WHERE k.conrelid = rel.oid
+        AND (rel.cols IS NULL OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = k.conrelid
+                                            AND a.attnum = ANY (k.conkey) AND a.attname = ANY (rel.cols)))),
+    (SELECT string_agg(i.relname || ':' || pg_get_indexdef(i.oid), ',' ORDER BY i.relname)
+       FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid
+      WHERE x.indrelid = rel.oid
+        AND (rel.cols IS NULL OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = x.indrelid
+                                            AND a.attnum = ANY (x.indkey::int2[]) AND a.attname = ANY (rel.cols))))
+    ) AS body FROM rel)
+  SELECT t AS item, md5(body) AS fp FROM parts WHERE NOT is_new AND NOT absent
+  UNION ALL
+  SELECT 'new_tables', md5(string_agg(t || '=' || CASE WHEN absent THEN 'absent' ELSE body END, ' ; ' ORDER BY t))
+    FROM parts WHERE is_new
+), e(item, post) AS (VALUES
+  ('aria_actions', '9016aabf0adaf5056e3da8d1ca6b51a9'),
+  ('assistant_conversations', '0ec0df3da735d8f840a267aacfb83086'),
+  ('assistant_messages', 'b861b9ad2a72e5b12c7f926ceac9b2cf'),
+  ('new_tables', '395fea6f77bcf29c0195ded69d6f0bef'),
+  ('tasks', '03c5ab3ac7ff7b98fa742089417b4db4')),
+chk AS (SELECT
+  (SELECT count(*) FROM e JOIN f USING (item) WHERE f.fp = e.post) AS tables_as_expected,
+  (SELECT count(*) FROM pg_class c, aclexplode(c.relacl) x
+    WHERE c.oid IN ('public.assistant_conversations'::regclass, 'public.assistant_messages'::regclass, 'public.assistant_turns'::regclass, 'public.assistant_turn_rounds'::regclass, 'public.assistant_turn_charges'::regclass, 'public.assistant_tool_calls'::regclass, 'public.messenger_daily_usage'::regclass)
+      AND (x.grantee = 0 OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated'))) AS client_privileges,
+  (SELECT count(*) FROM unnest(ARRAY['assistant_turns', 'assistant_turn_rounds', 'assistant_turn_charges',
+                                     'assistant_tool_calls', 'messenger_daily_usage']) t
+    WHERE has_table_privilege('service_role', 'public.' || t, 'SELECT, INSERT, UPDATE, DELETE')) AS backend_tables,
+  (obj_description('public.assistant_turns'::regclass, 'pg_class') LIKE '047 pre-047 client MAINTAIN holders%') AS maintain_recorded,
   (SELECT count(*) FROM public.aria_actions WHERE owner_user_id IS NOT NULL) AS private_cards,
-  (SELECT count(*) FROM public.assistant_conversations WHERE origin <> 'legacy') AS messenger_conversations,
-  (SELECT count(*) FROM public.assistant_conversations c WHERE last_message_at IS DISTINCT FROM
-     (SELECT max(created_at) FROM public.assistant_messages m WHERE m.conversation_id = c.id)) AS backfill_mismatches)
-SELECT *, (new_tables = 5 AND rls_on = 7 AND client_grants = 0 AND client_column_grants = 0 AND new_table_policies = 0
-           AND assistant_policies = 'assistant_conversations_owner_read SELECT (user_id=auth.uid()); assistant_messages_owner_read SELECT (user_id=auth.uid())'
-           AND card_policy = '((is_business_member(auth.uid(),business_id)AND((owner_user_idISNULL)OR(owner_user_id=auth.uid())))OR(is_platform_admin(auth.uid())AND(owner_user_idISNULL)))'
-           AND card_policies = 1 AND task_policies = 5 AND named_checks = 23 AND named_uniques = 10
-           AND private_cards = 0 AND messenger_conversations = 0 AND backfill_mismatches = 0) AS all_ok
-FROM chk;
+  (SELECT count(*) FROM public.assistant_conversations WHERE origin <> 'legacy') AS messenger_conversations)
+SELECT *, (tables_as_expected = 5 AND client_privileges = 0 AND backend_tables = 5 AND maintain_recorded
+           AND private_cards = 0 AND messenger_conversations = 0) AS all_ok
+  FROM chk;
 ```
 
 **EXPECT:** one row, with **`all_ok` = true**. In detail:
-- `new_tables` 5, `rls_on` 7, `client_grants` 0, `client_column_grants` 0 and `new_table_policies` 0;
-- `assistant_policies` lists the two `_owner_read` policies;
-- `card_policies` 1, `task_policies` 5, `named_checks` 23 and `named_uniques` 10;
-- `private_cards` 0, `messenger_conversations` 0 and `backfill_mismatches` 0.
+- `tables_as_expected` 5: every touched table, and the five new ones, are exactly as 047 defines them. That covers every column, default, constraint, index, policy and privilege.
+- `client_privileges` 0: no browser role, and no PUBLIC grant, holds anything on the seven closed tables.
+- `backend_tables` 5;
+- `maintain_recorded` true;
+- `private_cards` 0 and `messenger_conversations` 0.
+
+STEP 1 itself checks that `last_message_at` matches each conversation's newest message, while chat writes are paused, and refuses if not.
 
 **STOP IF:** `all_ok` is false. Send me the row.
 
@@ -205,26 +272,26 @@ FROM chk;
 
 Repeat STEP 1 exactly, then STEP 0.
 
-**EXPECT:** STEP 1 gives *Success* again. STEP 0 now says **already applied** on all four rows.
+**EXPECT:** STEP 1 gives *Success* again. STEP 0 now says **already applied** on all five rows.
 
 ---
 
 ## R1 rehearsal (staging only): the full undo
 
-1. Type `BEGIN;` and `SET LOCAL lock_timeout = '5s';` into an empty editor.
+1. Type the same three lines as STEP 1 (`BEGIN;`, `SET LOCAL lock_timeout = '5s';`, `SET LOCAL statement_timeout = '120s';`) into an empty editor.
 2. Paste **all of `backend/migrations/047_messenger_core_rollback_r1.sql`** under them.
 3. Type `COMMIT;` at the end, and run it.
 4. Run **STEP 0b** again.
 
 **EXPECT:**
 - *Success*;
-- STEP 0b returns **exactly B**;
-- STEP 0 says **ready** on all four rows.
+- STEP 0b returns **exactly B and A**;
+- STEP 0 says **ready** on all five rows.
 
 **STOP IF:** any of these happens:
 - the error `047 R1: messenger data exists`. That means R1 refused to remove messenger data. Nothing changed; tell me.
 - any other error;
-- STEP 0b doesn't return B.
+- STEP 0b doesn't return B and A.
 
 **Then re-apply:** run STEP 1 and STEP 2 again. Staging stays on 047.
 
@@ -260,6 +327,23 @@ The script adds a test business on staging, with three test users, private cards
 **What the rehearsal doesn't cover: the API.** Today the backend reads cards with its own connection and filters by business only, not by owner (`aria_actions.py` list and get). So **private cards need MSG-1b's owner filter on every card endpoint** (ticket §3.7) before any exist. Only MSG-1b creates them, so 1a alone is safe.
 
 That's a change to the ticket's 1a completion evidence. The API check, as another member and as a platform admin, moves to the MSG-1b staging rehearsal, where the filter exists to be tested. It's recorded in the ticket's §2.
+
+---
+
+## R2 on production: only if I ask
+
+Use R2 only if messenger data exists and the messenger must be switched off. It deletes nothing and re-exposes nothing.
+
+1. Type the same three lines as STEP 1 into an empty editor.
+2. Paste **all of `backend/migrations/047_messenger_core_rollback_r2.sql`** under them.
+3. Type `COMMIT;` at the end, and run it once.
+4. Run STEP 2.
+
+**EXPECT:**
+- *Success*;
+- STEP 2 still shows `client_privileges` 0 and `tables_as_expected` 5. `private_cards` may now be above 0: R2 keeps the cards.
+
+**STOP IF:** any error. It's one transaction, so nothing will have changed.
 
 ---
 

@@ -1186,3 +1186,146 @@ def test_r2_never_reexposes_private_cards(db, world):
             assert no_column_privileges(db, table, role)
     db.execute("SELECT count(*) FROM businesses WHERE coalesce((feature_flags->>'messenger')::boolean, false)")
     assert db.fetchone()[0] == 0                               # switched off everywhere
+
+
+# --------------------------------------------------- 5 · the runbook's own SQL, and Codex code review 1 ---
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNBOOK = ROOT / "audits" / "047-PROD-RUNBOOK.md"
+REHEARSAL = ROOT / "audits" / "047-staging-r2-rehearsal.sql"
+FINGERPRINT = (Path(__file__).resolve().parent / "sql" / "fingerprint_047.sql").read_text().rstrip("\n")
+
+
+def runbook_block(heading):
+    text_ = RUNBOOK.read_text()
+    start = text_.index(heading)
+    a = text_.index("```sql\n", start) + len("```sql\n")
+    return text_[a:text_.index("\n```", a)]
+
+
+def indented(text_, n):
+    return "\n".join((" " * n + line) if line else line for line in text_.splitlines())
+
+
+def test_one_fingerprint_everywhere():
+    """The migration's PRE check, STEP 0 and VERIFY all use the same canonical fingerprint query."""
+    assert indented(FINGERPRINT, 4) in FORWARD.read_text()
+    for heading in ("## STEP 0 — Read-only check", "## STEP 2 — VERIFY"):
+        assert indented(FINGERPRINT, 2) in runbook_block(heading), heading
+
+
+def step0(cur):
+    cur.execute(runbook_block("## STEP 0 — Read-only check"))
+    return {item: state for item, state, _fp, _version in cur.fetchall()}
+
+
+def test_runbook_step0_and_verify_on_the_applied_database(db):
+    assert set(step0(db).values()) == {"already applied"} and len(step0(db)) == 5
+    db.execute(runbook_block("## STEP 2 — VERIFY"))
+    row = dict(zip([d[0] for d in db.description], db.fetchone()))
+    assert row["all_ok"] is True, row
+
+
+def test_runbook_step0_and_snapshot_after_r1(db, world):
+    clear_messenger_rows(db)
+    run_file(db, R1)
+    assert set(step0(db).values()) == {"ready"}
+    db.execute(runbook_block("## STEP 0b — Read-only before-snapshot"))
+    snapshot_md5 = db.fetchone()[0]
+    db.execute("SELECT md5(snapshot::text) FROM harness.pre047")
+    assert snapshot_md5 == db.fetchone()[0]
+
+
+def acls(cur):
+    cur.execute("SELECT relname, relacl::text FROM pg_class WHERE oid IN "
+                "('public.assistant_conversations'::regclass, 'public.assistant_messages'::regclass) ORDER BY 1")
+    return cur.fetchall()
+
+
+@pytest.mark.parametrize("baseline", ["as_replayed", "anon_without_maintain", "no_client_maintain"])
+def test_r1_restores_privileges_exactly_including_maintain(db, world, baseline):
+    """information_schema hides MAINTAIN (PostgreSQL 17): 047 records its holders and R1 restores exactly them."""
+    db.execute("SELECT current_setting('server_version_num')::int >= 170000")
+    if not db.fetchone()[0]:
+        pytest.skip("MAINTAIN exists from PostgreSQL 17")
+    clear_messenger_rows(db)
+    run_file(db, R1)
+    if baseline == "anon_without_maintain":
+        db.execute("REVOKE MAINTAIN ON public.assistant_messages FROM anon")
+    elif baseline == "no_client_maintain":
+        db.execute("REVOKE MAINTAIN ON public.assistant_conversations, public.assistant_messages FROM anon, authenticated")
+    before = acls(db)
+    run_file(db, FORWARD)
+    run_file(db, R1)
+    assert acls(db) == before
+
+
+@pytest.mark.parametrize("drift", [
+    "ALTER TABLE public.assistant_turns DISABLE ROW LEVEL SECURITY",
+    "GRANT SELECT ON public.assistant_turns TO authenticated",
+    "GRANT SELECT ON public.assistant_turn_rounds TO PUBLIC",
+    "DROP INDEX public.assistant_tool_calls_target_uq",
+    "ALTER TABLE public.assistant_turn_charges ALTER COLUMN state SET DEFAULT 'completed'",
+    "ALTER TABLE public.aria_actions DROP CONSTRAINT aria_actions_owner_chk",
+    "DROP TABLE public.messenger_daily_usage",
+    "GRANT SELECT ON public.assistant_messages TO PUBLIC",
+    "GRANT MAINTAIN ON public.assistant_turns TO anon",
+    "CREATE POLICY extra ON public.assistant_turns FOR SELECT TO authenticated USING (true)",
+])
+def test_pre_check_refuses_post_047_drift(db, drift):
+    """'Already applied' means exactly the post-047 state, not merely that the tables exist."""
+    if "MAINTAIN" in drift:
+        db.execute("SELECT current_setting('server_version_num')::int >= 170000")
+        if not db.fetchone()[0]:
+            pytest.skip("MAINTAIN exists from PostgreSQL 17")
+    db.execute(drift)
+    with savepoint(db):
+        with pytest.raises(psycopg2.errors.RaiseException) as exc:
+            run_file(db, FORWARD)
+        assert "047 PRE: drift on" in str(exc.value)
+
+
+def test_pre_check_refuses_a_public_grant_before_047(db):
+    clear_messenger_rows(db)
+    run_file(db, R1)
+    db.execute("GRANT SELECT ON public.aria_actions TO PUBLIC")
+    with savepoint(db):
+        with pytest.raises(psycopg2.errors.RaiseException) as exc:
+            run_file(db, FORWARD)
+        assert "047 PRE: drift on aria_actions" in str(exc.value)
+
+
+@pytest.mark.parametrize("seed", ["daily_usage", "job_tool_call", "conversation_title", "message_payload",
+                                  "card_operation_key", "task_conversation"])
+def test_r1_refuses_any_surviving_messenger_data(db, world, seed):
+    """No turn is not enough: every table R1 drops must be empty and every column it drops at its default."""
+    clear_messenger_rows(db)
+    if seed == "daily_usage":
+        db.execute("INSERT INTO messenger_daily_usage (business_id, uk_date) VALUES (%s, '2026-12-02')",
+                   (world["biz_a"],))
+    elif seed == "job_tool_call":
+        insert(db, "assistant_tool_calls", {**tool_call(world, None), "job_id": str(uuid4())})
+    elif seed == "conversation_title":
+        db.execute("UPDATE assistant_conversations SET title = 'x' WHERE id = %s", (world["conv"],))
+    elif seed == "message_payload":
+        insert(db, "assistant_messages", {"conversation_id": world["conv"], "business_id": world["biz_a"],
+                                          "user_id": world["a1"], "role": "user", "content": "x", "payload": {"a": 1}})
+    elif seed == "card_operation_key":
+        insert(db, "aria_actions", {"business_id": world["biz_a"], "action_type": "send_email", "payload": {},
+                                    "expires_at": LATER, "operation_key": "op-r1"})
+    else:
+        insert(db, "tasks", {"business_id": world["biz_a"], "title": "t", "conversation_id": world["conv"]})
+    with savepoint(db):
+        with pytest.raises(psycopg2.errors.RaiseException) as exc:
+            run_file(db, R1)
+        assert "047 R1: messenger data exists" in str(exc.value)
+
+
+def test_r2_rehearsal_script_runs_r2_verbatim_and_reports_ok(db):
+    script = REHEARSAL.read_text()
+    assert R2.read_text() in script
+    assert not has_tx_control(script)
+    with savepoint(db):
+        with pytest.raises(psycopg2.errors.RaiseException) as exc:
+            db.execute(script)
+        assert "047 R2 REHEARSAL OK:" in str(exc.value), str(exc.value)

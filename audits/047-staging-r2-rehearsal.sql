@@ -6,7 +6,8 @@
 --   anything else                 send me the whole message
 -- The first two statements refuse to seed anything unless all of this runs as ONE transaction.
 
-SELECT set_config('bh047.tx', txid_current()::text, true);
+SELECT set_config('bh047.tx', txid_current()::text, true), set_config('lock_timeout', '5s', true),
+       set_config('statement_timeout', '120s', true);
 
 DO $seed$
 DECLARE a1 uuid := gen_random_uuid(); a2 uuid := gen_random_uuid(); admin uuid := gen_random_uuid();

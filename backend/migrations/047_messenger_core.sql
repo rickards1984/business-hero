@@ -21,85 +21,119 @@
 
 DO $m047$
 DECLARE
-  applied boolean := to_regclass('public.assistant_turns') IS NOT NULL;
-  t text;
-  got text;
-  want text;
-  -- The 035 read policy and its 047 replacement (whitespace removed, as pg_policies deparses them).
-  q035 constant text := '(is_business_member(auth.uid(),business_id)ORis_platform_admin(auth.uid()))';
-  q047 constant text := '((is_business_member(auth.uid(),business_id)AND((owner_user_id IS NULL)OR(owner_user_id=auth.uid())))'
-                        'OR(is_platform_admin(auth.uid())AND(owner_user_id IS NULL)))';
-  all_client constant text := 'anon:DELETE,anon:INSERT,anon:REFERENCES,anon:SELECT,anon:TRIGGER,anon:TRUNCATE,anon:UPDATE,'
-                              'authenticated:DELETE,authenticated:INSERT,authenticated:REFERENCES,authenticated:SELECT,'
-                              'authenticated:TRIGGER,authenticated:TRUNCATE,authenticated:UPDATE';
-  tasks_policies constant text :=
-    'Members can select tasks for their businesses|PERMISSIVE|SELECT|{authenticated}|(EXISTS(SELECT1FROMbusiness_membersbmWHERE((bm.business_id=tasks.business_id)AND(bm.user_id=auth.uid()))))|-;'
-    'tasks_delete_if_owner|PERMISSIVE|DELETE|{authenticated}|(EXISTS(SELECT1FROMbusiness_membersbmWHERE((bm.business_id=tasks.business_id)AND(bm.user_id=auth.uid())AND(bm.role=''owner''::text)AND(bm.is_active=true))))|-;'
-    'tasks_insert_if_member|PERMISSIVE|INSERT|{authenticated}|-|(EXISTS(SELECT1FROMbusiness_membersbmWHERE((bm.business_id=tasks.business_id)AND(bm.user_id=auth.uid())AND(bm.is_active=true))));'
-    'tasks_select_if_member|PERMISSIVE|SELECT|{authenticated}|(EXISTS(SELECT1FROMbusiness_membersbmWHERE((bm.business_id=tasks.business_id)AND(bm.user_id=auth.uid())AND(bm.is_active=true))))|-;'
-    'tasks_update_if_member|PERMISSIVE|UPDATE|{authenticated}|(EXISTS(SELECT1FROMbusiness_membersbmWHERE((bm.business_id=tasks.business_id)AND(bm.user_id=auth.uid())AND(bm.is_active=true))))|(EXISTS(SELECT1FROMbusiness_membersbmWHERE((bm.business_id=tasks.business_id)AND(bm.user_id=auth.uid())AND(bm.is_active=true))))';
-  member_access constant text := '_member_access|PERMISSIVE|ALL|{authenticated}|' || q035 || '|' || q035;
+  -- Fingerprints (backend/tests/sql/fingerprint_047.sql) of the exact pre-047 and post-047 states: for each
+  -- touched table its RLS flags, anon/authenticated/PUBLIC table and column privileges, every policy, and the
+  -- definition of every column, constraint and index 047 adds; for the five new tables, their complete
+  -- definition and every non-owner privilege. MAINTAIN (PostgreSQL 17) is left out here and handled apart.
+  pre constant jsonb := '{"assistant_conversations": "860b0f7df415b54d73a0d3cb01238a52",
+                          "assistant_messages": "55145ee1e05ea8ab28cf80225ddf4b73",
+                          "aria_actions": "2d315b510d061534ffee57d70b344ab8",
+                          "tasks": "cfff4f6b81d4b2b1b6a4b257c352d9e3",
+                          "new_tables": "9d91517e622ef2b31d5d68c8a6f07259"}';
+  post constant jsonb := '{"assistant_conversations": "0ec0df3da735d8f840a267aacfb83086",
+                           "assistant_messages": "b861b9ad2a72e5b12c7f926ceac9b2cf",
+                           "aria_actions": "9016aabf0adaf5056e3da8d1ca6b51a9",
+                           "tasks": "03c5ab3ac7ff7b98fa742089417b4db4",
+                           "new_tables": "395fea6f77bcf29c0195ded69d6f0bef"}';
+  r record;
+  seen int := 0;
+  is_pre boolean := true;
+  is_post boolean := true;
+  bad text;
+  fps text := '';
+  tbl text;
+  maint jsonb;
 BEGIN
-  -- ------------------------------------------------------------------------------------- PRE check ---
-  -- One line per table: RLS (enabled/forced) # anon+authenticated table privileges (MAINTAIN ignored:
-  -- PostgreSQL 17 only) # explicit column privileges for those roles # every policy, whitespace removed.
-  FOREACH t IN ARRAY ARRAY['assistant_conversations', 'assistant_messages', 'aria_actions', 'tasks'] LOOP
-    SELECT c.relrowsecurity::text || '/' || c.relforcerowsecurity::text || '#'
-           || coalesce((SELECT string_agg(r.rolname || ':' || x.privilege_type, ',' ORDER BY r.rolname, x.privilege_type)
-                          FROM aclexplode(c.relacl) x JOIN pg_roles r ON r.oid = x.grantee
-                         WHERE r.rolname IN ('anon', 'authenticated') AND x.privilege_type <> 'MAINTAIN'), '') || '#'
-           || (SELECT count(*) FROM pg_attribute a, aclexplode(a.attacl) x JOIN pg_roles r ON r.oid = x.grantee
-                WHERE a.attrelid = c.oid AND r.rolname IN ('anon', 'authenticated'))::text || '#'
-           || coalesce((SELECT string_agg(p.policyname || '|' || p.permissive || '|' || p.cmd || '|' || p.roles::text || '|'
-                                          || coalesce(regexp_replace(p.qual, '\s+', '', 'g'), '-') || '|'
-                                          || coalesce(regexp_replace(p.with_check, '\s+', '', 'g'), '-'), ';' ORDER BY p.policyname)
-                          FROM pg_policies p WHERE p.schemaname = 'public' AND p.tablename = c.relname), '')
-      INTO got
-      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public'
-     WHERE c.relname = t AND c.relkind = 'r';
+  -- Writes to the four existing tables wait from here to COMMIT (at most lock_timeout to get the locks),
+  -- so the check, the backfill and its verification all see one state.
+  LOCK TABLE public.assistant_conversations, public.assistant_messages, public.aria_actions, public.tasks
+    IN ACCESS EXCLUSIVE MODE;
 
-    want := CASE
-      WHEN t IN ('assistant_conversations', 'assistant_messages') AND NOT applied
-        THEN 'true/false#' || all_client || '#0#' || t || member_access
-      WHEN t IN ('assistant_conversations', 'assistant_messages')
-        THEN 'true/false##0#' || t || '_owner_read|PERMISSIVE|SELECT|{authenticated}|(user_id=auth.uid())|-'
-      WHEN t = 'aria_actions'
-        THEN 'true/false#authenticated:SELECT#0#aria_actions_member_read|PERMISSIVE|SELECT|{authenticated}|'
-             || CASE WHEN applied THEN replace(q047, ' ', '') ELSE q035 END || '|-'
-      ELSE 'true/false#' || all_client || '#0#' || tasks_policies
-    END;
-    -- Columns: before 047 none of the columns it adds to this table exist; after it, all of them do.
-    IF (SELECT count(*) FROM information_schema.columns
-         WHERE table_schema = 'public' AND table_name = t
-           AND column_name = ANY (CASE t
-             WHEN 'assistant_conversations' THEN ARRAY['title', 'pinned', 'archived_at', 'last_message_at', 'kind',
-               'origin', 'summary', 'summary_sources', 'summary_through', 'deleting_at', 'deleted_at']
-             WHEN 'assistant_messages' THEN ARRAY['kind', 'payload', 'turn_id']
-             WHEN 'aria_actions' THEN ARRAY['owner_user_id', 'conversation_id', 'operation_key', 'created_via']
-             ELSE ARRAY['created_by_user_id', 'conversation_id', 'operation_key', 'created_via'] END))
-       <> (CASE WHEN NOT applied THEN 0 WHEN t = 'assistant_conversations' THEN 11
-                WHEN t = 'assistant_messages' THEN 3 ELSE 4 END)
-    THEN
-      RAISE EXCEPTION '047 PRE: drift on % (columns)', t;
-    END IF;
-    IF got IS DISTINCT FROM want THEN
-      RAISE EXCEPTION '047 PRE: drift on %', t USING DETAIL = 'expected: ' || want || E'\nfound:    ' || coalesce(got, '(table missing)');
-    END IF;
+  -- ------------------------------------------------------------------------------------- PRE check ---
+  FOR r IN
+    WITH spec(t, cols) AS (VALUES
+      ('assistant_conversations', ARRAY['title', 'pinned', 'archived_at', 'last_message_at', 'kind', 'origin', 'summary',
+                                        'summary_sources', 'summary_through', 'deleting_at', 'deleted_at']),
+      ('assistant_messages', ARRAY['kind', 'payload', 'turn_id']),
+      ('aria_actions', ARRAY['owner_user_id', 'conversation_id', 'operation_key', 'created_via']),
+      ('tasks', ARRAY['created_by_user_id', 'conversation_id', 'operation_key', 'created_via']),
+      ('assistant_turns', NULL::text[]), ('assistant_turn_rounds', NULL), ('assistant_turn_charges', NULL),
+      ('assistant_tool_calls', NULL), ('messenger_daily_usage', NULL)),
+    rel AS (SELECT s.t, s.cols, c.oid, c.relowner, c.relrowsecurity, c.relforcerowsecurity, c.relacl
+              FROM spec s LEFT JOIN pg_class c ON c.oid = to_regclass('public.' || s.t)),
+    parts AS (SELECT rel.t, rel.cols IS NULL AS is_new, rel.oid IS NULL AS absent, concat_ws(' # ',
+      rel.relrowsecurity::text || '/' || rel.relforcerowsecurity::text,
+      (SELECT string_agg(g.who || ':' || g.privs, ',' ORDER BY g.who)
+         FROM (SELECT CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END AS who,
+                      string_agg(x.privilege_type, '/' ORDER BY x.privilege_type) AS privs
+                 FROM aclexplode(rel.relacl) x
+                WHERE x.privilege_type <> 'MAINTAIN' AND x.grantee <> rel.relowner
+                  AND (rel.cols IS NULL OR x.grantee = 0 OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated'))
+                GROUP BY 1) g),
+      (SELECT count(*) FROM pg_attribute a, aclexplode(a.attacl) x
+        WHERE a.attrelid = rel.oid AND (rel.cols IS NULL OR x.grantee = 0 OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated')))::text,
+      (SELECT string_agg(p.policyname || '|' || p.permissive || '|' || p.cmd || '|' || p.roles::text || '|'
+                         || coalesce(regexp_replace(p.qual, '\s+', '', 'g'), '-') || '|'
+                         || coalesce(regexp_replace(p.with_check, '\s+', '', 'g'), '-'), ';' ORDER BY p.policyname)
+         FROM pg_policies p WHERE p.schemaname = 'public' AND p.tablename = rel.t),
+      (SELECT string_agg(a.attname || ':' || format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull::text || ':'
+                         || coalesce(pg_get_expr(d.adbin, d.adrelid), '-'), ',' ORDER BY a.attname)
+         FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+        WHERE a.attrelid = rel.oid AND a.attnum > 0 AND NOT a.attisdropped
+          AND (rel.cols IS NULL OR a.attname = ANY (rel.cols))),
+      (SELECT string_agg(k.conname || ':' || pg_get_constraintdef(k.oid) || ':' || k.convalidated::text, ',' ORDER BY k.conname)
+         FROM pg_constraint k
+        WHERE k.conrelid = rel.oid
+          AND (rel.cols IS NULL OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = k.conrelid
+                                              AND a.attnum = ANY (k.conkey) AND a.attname = ANY (rel.cols)))),
+      (SELECT string_agg(i.relname || ':' || pg_get_indexdef(i.oid), ',' ORDER BY i.relname)
+         FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid
+        WHERE x.indrelid = rel.oid
+          AND (rel.cols IS NULL OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = x.indrelid
+                                              AND a.attnum = ANY (x.indkey::int2[]) AND a.attname = ANY (rel.cols))))
+      ) AS body FROM rel)
+    SELECT t AS item, md5(body) AS fp FROM parts WHERE NOT is_new AND NOT absent
+    UNION ALL
+    SELECT 'new_tables', md5(string_agg(t || '=' || CASE WHEN absent THEN 'absent' ELSE body END, ' ; ' ORDER BY t))
+      FROM parts WHERE is_new
+  LOOP
+    seen := seen + 1;
+    fps := fps || r.item || '=' || r.fp || ' ';
+    IF r.fp IS DISTINCT FROM pre->>r.item THEN is_pre := false; END IF;
+    IF r.fp IS DISTINCT FROM post->>r.item THEN is_post := false; END IF;
+    IF r.fp IS DISTINCT FROM pre->>r.item AND r.fp IS DISTINCT FROM post->>r.item THEN bad := coalesce(bad, r.item); END IF;
   END LOOP;
-  IF applied THEN
-    FOREACH t IN ARRAY ARRAY['assistant_turn_rounds', 'assistant_turn_charges', 'assistant_tool_calls', 'messenger_daily_usage'] LOOP
-      IF to_regclass('public.' || t) IS NULL THEN
-        RAISE EXCEPTION '047 PRE: drift on % (missing; 047 partly applied)', t;
-      END IF;
-    END LOOP;
+  IF seen <> 5 THEN
+    RAISE EXCEPTION '047 PRE: drift on a touched table (missing)' USING DETAIL = fps;
+  END IF;
+  IF is_post THEN
+    -- Already applied: also no client privilege of any kind (MAINTAIN included) on the seven closed tables.
+    IF EXISTS (SELECT 1 FROM pg_class c, aclexplode(c.relacl) x
+                WHERE c.oid IN ('public.assistant_conversations'::regclass, 'public.assistant_messages'::regclass,
+                                'public.assistant_turns'::regclass, 'public.assistant_turn_rounds'::regclass,
+                                'public.assistant_turn_charges'::regclass, 'public.assistant_tool_calls'::regclass,
+                                'public.messenger_daily_usage'::regclass)
+                  AND (x.grantee = 0 OR pg_get_userbyid(x.grantee) IN ('anon', 'authenticated'))) THEN
+      RAISE EXCEPTION '047 PRE: drift on the closed tables (a client privilege is back)';
+    END IF;
     RAISE NOTICE '047: already applied; nothing changed';
     RETURN;
   END IF;
-  FOREACH t IN ARRAY ARRAY['assistant_turn_rounds', 'assistant_turn_charges', 'assistant_tool_calls', 'messenger_daily_usage'] LOOP
-    IF to_regclass('public.' || t) IS NOT NULL THEN
-      RAISE EXCEPTION '047 PRE: drift on % (exists before 047)', t;
-    END IF;
-  END LOOP;
+  IF NOT is_pre THEN
+    -- A table in neither state, or a mix of pre- and post-047 tables (047 partly applied).
+    SELECT coalesce(bad, (SELECT k FROM jsonb_each_text(pre) e(k, v)
+                           WHERE fps NOT LIKE '%' || k || '=' || v || '%' ORDER BY k LIMIT 1)) INTO bad;
+    RAISE EXCEPTION '047 PRE: drift on %', bad USING DETAIL = 'found: ' || fps;
+  END IF;
+
+  -- Record which client roles held MAINTAIN (PostgreSQL 17) on the two assistant tables, so R1 restores
+  -- exactly those; information_schema cannot show it.
+  SELECT jsonb_object_agg(c.relname, coalesce((SELECT jsonb_agg(pg_get_userbyid(x.grantee) ORDER BY 1)
+                                                 FROM aclexplode(c.relacl) x
+                                                WHERE x.privilege_type = 'MAINTAIN'
+                                                  AND pg_get_userbyid(x.grantee) IN ('anon', 'authenticated')), '[]'))
+    INTO maint
+    FROM pg_class c WHERE c.oid IN ('public.assistant_conversations'::regclass, 'public.assistant_messages'::regclass);
 
   -- ----------------------------------------------------------------------- existing tables: columns ---
   ALTER TABLE public.assistant_conversations
@@ -122,6 +156,11 @@ BEGIN
      SET last_message_at = m.newest
     FROM (SELECT conversation_id, max(created_at) AS newest FROM public.assistant_messages GROUP BY conversation_id) m
    WHERE m.conversation_id = c.id;
+  IF EXISTS (SELECT 1 FROM public.assistant_conversations c
+              WHERE c.last_message_at IS DISTINCT FROM (SELECT max(m.created_at) FROM public.assistant_messages m
+                                                        WHERE m.conversation_id = c.id)) THEN
+    RAISE EXCEPTION '047: last_message_at backfill does not match the newest message';
+  END IF;
 
   -- -------------------------------------------------------------------------------- the new tables ---
   CREATE TABLE public.assistant_turns (
@@ -153,6 +192,8 @@ BEGIN
     updated_at timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT assistant_turns_settled_chk CHECK ((settled_at IS NULL) = (settled_credits IS NULL))
   );
+  EXECUTE format('COMMENT ON TABLE public.assistant_turns IS %L',
+                 '047 pre-047 client MAINTAIN holders (read by rollback R1): ' || maint::text);
   CREATE UNIQUE INDEX assistant_turns_client_uq ON public.assistant_turns (user_id, conversation_id, client_turn_id);
   CREATE UNIQUE INDEX assistant_turns_one_active_uq ON public.assistant_turns (conversation_id)
     WHERE state IN ('claimed', 'running');
@@ -258,11 +299,11 @@ BEGIN
 
   -- ------------------------------------------------------------------------------ access control ---
   -- New tables: RLS on, no policies, backend (service_role) only.
-  FOREACH t IN ARRAY ARRAY['assistant_turns', 'assistant_turn_rounds', 'assistant_turn_charges',
+  FOREACH tbl IN ARRAY ARRAY['assistant_turns', 'assistant_turn_rounds', 'assistant_turn_charges',
                            'assistant_tool_calls', 'messenger_daily_usage'] LOOP
-    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', t);
-    EXECUTE format('REVOKE ALL ON public.%I FROM anon, authenticated', t);
-    EXECUTE format('GRANT ALL ON public.%I TO service_role', t);
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
+    EXECUTE format('REVOKE ALL ON public.%I FROM anon, authenticated', tbl);
+    EXECUTE format('GRANT ALL ON public.%I TO service_role', tbl);
   END LOOP;
 
   -- Closing the existing gap: no client privileges on conversations or messages (the API is the only
