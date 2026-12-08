@@ -14,12 +14,18 @@
 # and this line is the definition pg_policies renders on the replay.
 # Added 19 Oct 2026 (AUTO-2, Claude): chase_replies_member_read from 036, the same
 # member-read shape; reviewed against backend/migrations/036_chase_replies.sql.
+# Changed 8 Dec 2026 (MSG-1a, Claude): 047 narrows aria_actions_member_read so a
+# conversation card (owner_user_id set) is visible only to its owner, and replaces
+# the July assistant_*_member_access policies (now in DROPPED_SINCE_JULY) with
+# read-only owner policies; reviewed against backend/migrations/047_messenger_core.sql.
 # The RLS suite asserts every live policy matches EXACTLY one of these
 # two files; change a policy and this file must change with it, on purpose.
 tablename,policyname,cmd,roles,qual,with_check
 accounting_providers,accounting_providers_admin_write,ALL,{authenticated},is_platform_admin(auth.uid()),is_platform_admin(auth.uid())
 accounting_providers,accounting_providers_public_read,SELECT,"{anon,authenticated}",true,null
-aria_actions,aria_actions_member_read,SELECT,{authenticated},"(is_business_member(auth.uid(), business_id) OR is_platform_admin(auth.uid()))",null
+aria_actions,aria_actions_member_read,SELECT,{authenticated},"((is_business_member(auth.uid(), business_id) AND ((owner_user_id IS NULL) OR (owner_user_id = auth.uid()))) OR (is_platform_admin(auth.uid()) AND (owner_user_id IS NULL)))",null
+assistant_conversations,assistant_conversations_owner_read,SELECT,{authenticated},(user_id = auth.uid()),null
+assistant_messages,assistant_messages_owner_read,SELECT,{authenticated},(user_id = auth.uid()),null
 chase_replies,chase_replies_member_read,SELECT,{authenticated},"(is_business_member(auth.uid(), business_id) OR is_platform_admin(auth.uid()))",null
 automation_executions,automation_executions_member_access,ALL,{authenticated},"(is_business_member(auth.uid(), business_id) OR is_platform_admin(auth.uid()))","(is_business_member(auth.uid(), business_id) OR is_platform_admin(auth.uid()))"
 automation_rule_templates,automation_rule_templates_admin_write,ALL,{authenticated},is_platform_admin(auth.uid()),is_platform_admin(auth.uid())

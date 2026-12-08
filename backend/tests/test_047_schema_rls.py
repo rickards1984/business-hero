@@ -805,18 +805,36 @@ def _part(snap, key, table):
     return [row for row in (snap[key] or []) if row[0] == table]
 
 
+PROVENANCE = ("owner_user_id", "conversation_id", "operation_key", "created_via", "created_by_user_id")
+
+
+def _existing(snap, key, table):
+    """information_schema.column_privileges lists table-level grants once per column, so the new provenance
+    columns appear there by inheritance; compare the pre-existing columns exactly and check the new ones apart."""
+    rows = _part(snap, key, table)
+    return [r for r in rows if r[1] not in PROVENANCE] if key == "column_grants" else rows
+
+
+def no_explicit_column_grants(cur, table, cols):
+    cur.execute("""SELECT attname FROM pg_attribute WHERE attrelid = %s::regclass AND attname = ANY(%s)
+                   AND attacl IS NOT NULL""", (f"public.{table}", list(cols)))
+    return cur.fetchall() == []
+
+
 @pytest.mark.parametrize("key", ["policies", "table_grants", "column_grants", "rls"])
 def test_tasks_security_is_unchanged(db, key):
     db.execute("SELECT snapshot FROM harness.pre047")
     before = db.fetchone()[0]
-    assert _part(snapshot(db), key, "tasks") == _part(before, key, "tasks")
+    assert _existing(snapshot(db), key, "tasks") == _part(before, key, "tasks")
+    assert no_explicit_column_grants(db, "tasks", PROVENANCE)        # new columns: inherited table grants only
 
 
 @pytest.mark.parametrize("key", ["table_grants", "column_grants", "rls"])
 def test_aria_actions_grants_and_rls_unchanged(db, key):
     db.execute("SELECT snapshot FROM harness.pre047")
     before = db.fetchone()[0]
-    assert _part(snapshot(db), key, "aria_actions") == _part(before, key, "aria_actions")
+    assert _existing(snapshot(db), key, "aria_actions") == _part(before, key, "aria_actions")
+    assert no_explicit_column_grants(db, "aria_actions", PROVENANCE)
 
 
 def test_aria_actions_policy_full_definition(db):
