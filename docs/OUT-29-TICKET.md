@@ -133,3 +133,8 @@ Part B/C: vitest for the summary line (collapsed by default, expands to the full
 ## Verification
 
 `./check.sh full` green; the Part A tests fail first only because the behaviour is missing (Codex checks), then pass. Mike's click-through after merge: Settings → MSC ops@ → "Let the warm-up decide (20)"; Home shows the summary lines; the next morning's check moves ops@ to 20 once it has 10 sending days; a reply shows its text.
+
+## Status
+
+- Codex test reviews 1–3: CHANGES REQUESTED, each answered (`audits/OUT-29-CODEX-REVIEW-1..3.md`). Review 3's findings answered in 283eefd; Mike asked for a fourth check (10 Dec 2026).
+- **Mike, 10 Dec 2026: "yes, tests do describe what I want."** (RED gate 2.)
