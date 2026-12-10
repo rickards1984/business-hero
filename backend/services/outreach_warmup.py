@@ -80,6 +80,10 @@ def step(session, bid, mailbox_id, moment: datetime) -> dict:
     unmet = _unmet(session, bid, box, moment)
     if unmet:
         return {"stage": stage_of(box), "stepped": False, "unmet": unmet}
+    from services import outreach_boost as boost
+    ev = boost.evidence(session, bid, box["mailbox_id"], moment, days=RECENT_DAYS)
+    why = (f"{int(box.get('sending_days') or 0)} sending days; in the last {RECENT_DAYS} days {ev['cold']} cold emails, "
+           f"{ev['bounces']} bounce{'' if ev['bounces'] == 1 else 's'}, no complaints, no failed check")
     changed = session.execute(text(
         "UPDATE outreach_mailboxes SET warmup_stage = 20, health_reviewed_at = :at, health_reviewed_by = NULL, "
         "updated_at = :at WHERE business_id = :b AND id = :id AND warmup_stage = 10"),
@@ -91,7 +95,7 @@ def step(session, bid, mailbox_id, moment: datetime) -> dict:
     log = doc.setdefault(LOG_KEY, {})
     entries = log.setdefault(str(box["mailbox_id"]), [])
     if not any(e.get("to") == 20 for e in entries):
-        entries.append({"to": 20, "at": moment.isoformat()})
+        entries.append({"to": 20, "from": 10, "at": moment.isoformat(), "why": why})
         setup._save_settings_doc(session, bid, doc)
     return {"stage": 20, "stepped": True, "unmet": []}
 

@@ -70,3 +70,32 @@ def test_aria_sees_todays_sending(h, monkeypatch):
     expected = outreach_dashboard.today(h.s, h.b, NOW)
     assert out["sending_today"]["inboxes"] == expected["inboxes"]
     assert out["sending_today"]["sent_today"] == 2
+
+
+def test_left_today_finds_the_real_capacity_across_inboxes_and_brands():
+    """Code review 2, finding 11: X->A, Y->A, X->B with five each is 10, not 5."""
+    from services.outreach_research import left_today
+    campaigns = {"1": {"id": "1", "mailbox_id": "X", "brand_id": "A", "status": "ready"},
+                 "2": {"id": "2", "mailbox_id": "Y", "brand_id": "A", "status": "ready"},
+                 "3": {"id": "3", "mailbox_id": "X", "brand_id": "B", "status": "ready"},
+                 "4": {"id": "4", "mailbox_id": "X", "brand_id": "B", "status": "draft"}}
+    room = {"box": {"X": 5, "Y": 5}, "brand": {"A": 5, "B": 5}, "campaign": {"1": 5, "2": 5, "3": 5, "4": 5}}
+    assert left_today(room, campaigns) == 10
+    room["brand"]["A"] = 1
+    assert left_today(room, campaigns) == 6
+    room["box"]["X"] = -2
+    assert left_today(room, campaigns) == 1
+
+
+def test_the_warm_up_log_says_when_and_why(h):
+    """Code review 2, finding 7: Aria can explain yesterday's step."""
+    from services import outreach_dashboard
+    from test_out29_warmup import daily_pass, history, inbox
+    from datetime import timedelta
+    inbox(h, sending_days=10, warmup_stage=10)
+    history(h, 30, days=14)
+    daily_pass(h, NOW - timedelta(days=1))
+    box = next(i for i in outreach_dashboard.today(h.s, h.b, NOW)["inboxes"] if i["mailbox_id"] == BOX)
+    assert box["stepped_today"] == [] and len(box["steps"]) == 1
+    step = box["steps"][0]
+    assert step["to"] == 20 and step["from"] == 10 and step["at"].startswith("2026-10-22") and "cold emails" in step["why"]

@@ -534,6 +534,8 @@ def today(session, business, moment: Optional[datetime] = None) -> dict:
                         "holding": status["unmet"] if status["stage"] == 10 and status["next"]
                         and status["next"]["sending_days_to_go"] == 0 else [],
                         "stepped_today": [s["to"] for s in stepped_today],
+                        # Code review 2, finding 7: every recorded step, with when and why.
+                        "steps": status["steps"],
                         "own_limit": int(box["daily_cap"] or 20)})
     room, campaigns = outreach_research._today_room(session, business, moment)
     waiting = int(session.execute(text(

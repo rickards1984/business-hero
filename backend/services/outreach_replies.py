@@ -153,38 +153,54 @@ def headroom(session, business, *, moment):
     return {'inboxes': out, 'near_ceiling': [b for b in out if b['near_ceiling']]}
 
 
-QUOTE_START = re.compile(
-    r'^\s*(?:on .{1,300}\bwrote:?\s*$|-{2,}\s*original message\s*-{2,}|_{5,}\s*$|'
-    r'from:\s.+$|sent from my \w+|begin forwarded message)', re.I)
-OUR_FOOTER = re.compile(r'^\s*(?:unsubscribe|privacy):\s*https?://|^\s*sent on behalf of\b', re.I)
+OUR_FOOTER = re.compile(r'^(?:\s*>)*\s*(?:(?:unsubscribe|privacy):\s*\S*https?://|sent on behalf of\b|source:\s*https?://)',
+                        re.I)
+CLASSIFY_LIMIT = 12000
 
 
-def new_text(body):
-    """OUT-29 (Codex code review 1): the recipient's OWN words, without the
-    quoted history a reply carries. Every outreach email ends with
-    "Unsubscribe: <link>", so a reply quoting it must never read as an
-    opt-out. Stops at the first quote marker ("On … wrote:", "From:",
-    "-----Original Message-----"); drops '>' lines and our footer lines."""
+def _norm(line):
+    return ' '.join(str(line).lstrip(' >').split()).lower()
+
+
+def _our_lines(session, bid):
+    """Every line of this business's own outreach wording (each campaign
+    step's subject and body), normalised: a reply that carries a copy of our
+    email, in any mail client's style, must never be read as its sender's words."""
+    lines = set()
+    for (raw,) in session.execute(text(
+            "SELECT template_text FROM outreach_sequence_steps WHERE business_id=:b"), {'b': str(bid)}):
+        try:
+            template = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        except ValueError:
+            continue
+        for part in (template.get('subject'), template.get('body')):
+            for line in str(part or '').splitlines():
+                if len(_norm(line)) >= 12:
+                    lines.add(_norm(line))
+    return lines
+
+
+def own_words(body, ours=frozenset()):
+    """OUT-29 (Codex code reviews 1 and 2): the sender's own words. Removes
+    ONLY what is provably not theirs: '>'-quoted lines, our footer lines
+    ("Unsubscribe: <link>", "Privacy:", "Sent on behalf of"), and lines copied
+    from our own emails. Nothing after a signature, a "From:" line or an
+    "On … wrote:" line is dropped, so an opt-out written anywhere still
+    counts: missing one is worse than a second look."""
     kept = []
     for line in str(body or '').splitlines():
-        if QUOTE_START.match(line):
-            break
-        if line.lstrip().startswith('>') or OUR_FOOTER.match(line):
+        if line.lstrip().startswith('>') or OUR_FOOTER.match(line) or (ours and _norm(line) in ours):
             continue
         kept.append(line)
     return '\n'.join(kept).strip()
 
 
-def _bounded(textual, limit=12000):
-    """Bounded for the classifier, keeping the start AND the end (a question
-    can be the last line of a long message)."""
-    textual = textual or ''
-    return textual if len(textual) <= limit else textual[:limit // 2] + '\n…\n' + textual[-(limit // 2):]
-
-
-def _context(inbound, full=None):
-    own = new_text(full if full is not None else inbound.get('body_text'))
-    return {'body': _bounded(own),
+def _context(inbound, full=None, ours=frozenset(), limit=None):
+    """What the classifier reads: the sender's WHOLE own text (A7). A reply
+    longer than CLASSIFY_LIMIT is never classified from a part of it: it goes
+    to the owner instead (see scan)."""
+    own = own_words(full if full is not None else inbound.get('body_text'), ours)
+    return {'body': own[:limit] if limit else own,
             'subject': (inbound.get('subject') or '')[:998]}
 
 
@@ -279,7 +295,7 @@ def original(session, business, *, reply_id, fetch=None):
     # The body and what it means, in ONE transaction under the business lock.
     _start(session, bid)
     _keep_body(session, bid, message[0]['id'], full)
-    if OPT_OUT.search(new_text(full)):
+    if OPT_OUT.search(own_words(full, _our_lines(session, bid))):
         prospect = send.rows(session, 'outreach_prospects', bid, 'AND id=:p', {'p': str(reply['prospect_id'])})
         if prospect:
             _suppress(session, bid, prospect[0], 'unsubscribe', now())
@@ -336,6 +352,7 @@ def scan(session, business, *, classify=None, moment=None, fetch=None):
         if not _awaiting_classification(reply):
             _hand_over(session, bid, reply, 'Reply needs owner review: classification did not finish', moment)
     captured = []
+    ours = _our_lines(session, bid)
     # Under the lock, only the candidates are read, each by id and re-checked.
     inbox = [m for mid in wanted for m in send.rows(session, 'email_messages', bid,
              "AND id=:id AND NOT EXISTS (SELECT 1 FROM outreach_replies r WHERE r.business_id=:bid "
@@ -368,7 +385,9 @@ def scan(session, business, *, classify=None, moment=None, fetch=None):
         if fetched is not None and not incoming.get('body_text'):
             _keep_body(session, bid, incoming['id'], fetched)
             incoming = {**incoming, 'body_text': fetched[:BODY_KEPT]}
-        optout = bool(OPT_OUT.search(new_text(fetched if fetched is not None else incoming.get('body_text'))))
+        own = own_words(fetched if fetched is not None else incoming.get('body_text'), ours)
+        optout = bool(OPT_OUT.search(own))
+        too_long = len(own) > CLASSIFY_LIMIT
         for candidate, _ in candidates:
             if optout:
                 _suppress(session, bid, candidate, 'unsubscribe', moment)
@@ -381,15 +400,16 @@ def scan(session, business, *, classify=None, moment=None, fetch=None):
             confidence=100 if optout else 0, classification_version=1, knowledge_refs=[],
             owner_id=_owner(session, bid, p), resolution='pending', received_at=received)
         reply = send.one(session, 'outreach_replies', bid, rid)
-        if optout or not matched or not incoming.get('body_text') or not accounts[str(incoming['email_account_id'])]['token_ciphertext']:
-            _hand_over(session, bid, reply, 'Opt-out' if optout else 'Reply needs owner review', moment)
+        if optout or not matched or too_long or not incoming.get('body_text') or not accounts[str(incoming['email_account_id'])]['token_ciphertext']:
+            _hand_over(session, bid, reply, 'Opt-out' if optout else 'Long reply: needs your review' if too_long
+                       else 'Reply needs owner review', moment)
         else:
             captured.append((rid, incoming, reply['updated_at']))
     session.commit()
     for rid, incoming, stamp in captured:
         with ai_costs.collect() as spent:
             try:
-                result = classify(_context(incoming, full.get(str(incoming['id'])))) if classify else {}
+                result = classify(_context(incoming, full.get(str(incoming['id'])), ours)) if classify else {}
                 category, confidence = result.get('category', 'unknown'), result.get('confidence', 0)
                 if category not in CATEGORIES or type(confidence) not in (int, float) or not 0 <= confidence <= 100:
                     category, confidence = 'unknown', 0
@@ -511,7 +531,7 @@ def propose_answer(session, business, *, reply_id, draft, moment):
     inbound = send.one(session, 'email_messages', bid, reply['inbound_email_id'])
     session.commit()
     try:
-        drafted = draft({'reply': _context(inbound), 'knowledge': facts}) if facts else None
+        drafted = draft({'reply': _context(inbound, limit=CLASSIFY_LIMIT), 'knowledge': facts}) if facts else None
     except Exception:
         drafted = None
     _start(session, bid)

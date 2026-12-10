@@ -411,7 +411,6 @@ def _html_to_text(html: str) -> str:
     text = _re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", html)
     # Quoted history is not the sender's own words (OUT-29, Codex code review 1).
     text = _re.sub(r"(?is)<blockquote\b.*?</blockquote>", " ", text)
-    text = _re.sub(r"(?is)<div[^>]*class=[\"'][^\"']*gmail_quote[^\"']*[\"'].*", " ", text)
     text = _re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>", "\n", text)
     text = _re.sub(r"<[^>]+>", " ", text)
     text = _html.unescape(text)

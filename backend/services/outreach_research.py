@@ -1440,19 +1440,46 @@ def _today_room(session, business, moment: datetime) -> tuple:
 
 def left_today(room: dict, campaigns: dict) -> int:
     """How many more cold emails can actually go today across the sending
-    campaigns, each bounded by its inbox, brand and campaign room, shared
-    (Codex code review 1: summing inbox room overstates it)."""
-    room = {k: dict(v) for k, v in room.items()}
-    total = 0
-    for c in sorted(campaigns.values(), key=lambda c: str(c["id"])):
+    campaigns: the maximum flow from inboxes through campaigns to brands, each
+    bounded by its room (Codex code reviews 1 and 2: a sum overstates it, a
+    greedy pass can understate it)."""
+    edges = {}   # (from, to) -> capacity
+
+    def add(u, v, cap):
+        if cap > 0:
+            edges[(u, v)] = edges.get((u, v), 0) + cap
+            edges.setdefault((v, u), 0)
+    for c in campaigns.values():
         if c["status"] not in ("ready", "running"):
             continue
-        keys = (("box", str(c["mailbox_id"])), ("brand", str(c["brand_id"])), ("campaign", str(c["id"])))
-        n = max(0, min(room[kind].get(key, 0) for kind, key in keys))
-        for kind, key in keys:
-            room[kind][key] = room[kind].get(key, 0) - n
-        total += n
-    return total
+        box, brand = "box:" + str(c["mailbox_id"]), "brand:" + str(c["brand_id"])
+        add(box, brand, room["campaign"].get(str(c["id"]), 0))
+    for key, cap in room["box"].items():
+        if ("box:" + key) in {u for u, _ in edges}:
+            add("source", "box:" + key, cap)
+    for key, cap in room["brand"].items():
+        if ("brand:" + key) in {v for _, v in edges}:
+            add("brand:" + key, "sink", cap)
+    total = 0
+    while True:   # Edmonds–Karp: a handful of nodes, so a few passes
+        parent, queue = {"source": None}, ["source"]
+        while queue and "sink" not in parent:
+            u = queue.pop(0)
+            for (a, b), cap in edges.items():
+                if a == u and cap > 0 and b not in parent:
+                    parent[b] = u
+                    queue.append(b)
+        if "sink" not in parent:
+            return total
+        path, v = [], "sink"
+        while parent[v] is not None:
+            path.append((parent[v], v))
+            v = parent[v]
+        push = min(edges[e] for e in path)
+        for a, b in path:
+            edges[(a, b)] -= push
+            edges[(b, a)] += push
+        total += push
 
 
 def _prepare_cards(session, business, prospect_ids: list, moment: Optional[datetime] = None) -> list:
