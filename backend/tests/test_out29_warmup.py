@@ -18,10 +18,15 @@ import pytest
 from sqlalchemy import text
 
 from test_outreach_send import (  # noqa: F401 - fixtures are used by name
-    A, BOX, CAMPAIGN, NOW, OWNER, STAMP, add, approve, database, h, propose)
+    A, BOX, CAMPAIGN, NOW, OWNER, STAMP, add, approve, database, h, propose, real_aria_actions)
 from test_outreach_boost import history, mock_now, replies
+from test_outreach_setup import db  # noqa: F401 - the setup harness, for the real wizard path
 
 from services import metering
+
+# Every send and refusal here goes through the REAL services.aria_actions path
+# (Codex review 1, finding 12), not the harness's LocalActions.
+pytestmark = pytest.mark.usefixtures("real_aria_actions")
 
 GENERIC = "Outreach is not currently eligible"
 PASS = {"domain_control": True, "spf": "pass", "dkim": "pass", "dmarc": "pass", "from_aligned": True}
@@ -116,6 +121,17 @@ def test_a_clean_inbox_steps_up_to_twenty_at_its_daily_check(h):
     assert box(h)["warmup_stage"] == 20 and len(log(h)) == 1
 
 
+def test_no_recent_sending_is_not_a_clean_record(h):
+    """Codex review 1, finding 8: ten sending days long ago and nothing sent in
+    the last 14 days proves nothing; it must have sent at least 20 cold
+    emails in the last 14 UK days to step up."""
+    inbox(h, sending_days=10, warmup_stage=10)
+    history(h, 19, days=14)
+    daily_pass(h)
+    assert box(h)["warmup_stage"] == 10 and log(h) == []
+    assert any("20 cold emails" in u for u in warmup().status(h.s, A, BOX, NOW)["unmet"])
+
+
 def test_nine_sending_days_is_not_enough(h):
     inbox(h, sending_days=9, warmup_stage=10)
     history(h, 60, days=14)
@@ -195,20 +211,44 @@ def test_status_reports_the_limit_what_sets_it_and_the_next_step(h):
 
 # --------------------------------------------------------- R3 the boost ---
 
+def history_before(h, n, *, ending_days_ago, days=14):
+    """n cold emails from the campaign inbox on the `days` UK days ending
+    `ending_days_ago` days before NOW."""
+    others = add(h.s, "prospects", email_key="older-" + str(n))
+    for i in range(n):
+        when = (NOW - timedelta(days=ending_days_ago + i % days)).astimezone(metering.LONDON).date().isoformat()
+        message = add(h.s, "messages", campaign_id=CAMPAIGN, mailbox_id=BOX, prospect_id=others,
+                      direction="outbound", state="accepted", kind="initial")
+        add(h.s, "usage_events", operation_key=f"older:{i}:{message}", kind="outreach_emails_sent", quantity=1,
+            state="committed", mailbox_id=BOX, local_send_date=when, message_id=message,
+            period_start=STAMP, period_end=STAMP)
+    h.s.commit()
+
+
 def test_an_automatic_twenty_counts_towards_the_boost(h):
     """R3: the OUT-19 G boost is unchanged (28 days and 200 clean cold emails
     at 20, approved by Mike on 30 Oct), counted from the day the inbox reached
     20 by itself: no owner's review is needed."""
     from services import outreach_boost
     inbox(h, sending_days=10, warmup_stage=10)
+    history_before(h, 30, ending_days_ago=30)
     daily_pass(h, NOW - timedelta(days=29))
+    reached = box(h)["health_reviewed_at"]
     assert box(h)["warmup_stage"] == 20 and box(h)["health_reviewed_by"] is None
     history(h, 200)
     replies(h, "interested")
+    # Today's passing check (Codex review 1, finding 7), keeping the day it reached 20.
+    h.s.execute(text("UPDATE outreach_mailboxes SET health_checked_at = :t WHERE mailbox_id = :m"),
+                {"t": STAMP, "m": BOX})
+    h.s.commit()
+    assert box(h)["health_reviewed_at"] == reached
     check = outreach_boost.eligibility(h.s, A, BOX, NOW)
     assert check["eligible"], check["unmet"]
+    h.s.execute(text("UPDATE outreach_mailboxes SET health_checked_at = :t WHERE mailbox_id = :m"),
+                {"t": (NOW - timedelta(days=2)).isoformat(), "m": BOX})
+    h.s.commit()
     early = outreach_boost.eligibility(h.s, A, BOX, NOW - timedelta(days=2))
-    assert not early["eligible"]
+    assert not early["eligible"] and any("28 days" in u for u in early["unmet"]), early["unmet"]
 
 
 # --------------------------------------------------------- A2 hidden caps ---
@@ -232,12 +272,27 @@ def test_registering_an_inbox_without_a_limit_leaves_it_to_the_warm_up(h, monkey
     assert box(h)["daily_cap"] == 20 and box(h)["warmup_stage"] == 5
 
 
-def test_a_new_campaign_without_a_limit_gets_twenty():
-    """A2: the source of the second hidden 5 (outreach_setup.py:1150)."""
-    import inspect
-    from services import outreach_setup as setup
-    source = inspect.getsource(setup)
-    assert 'int(data.get("daily_cap") or 5)' not in source
+def test_a_new_campaign_without_a_limit_gets_twenty(db):
+    """A2: the second hidden 5 (outreach_setup.create_first_campaign), through
+    the real setup path."""
+    import test_outreach_setup as t
+    from sqlmodel import Session
+    m = t.setup_module_or_missing()
+    biz = t.grant(db)
+    with Session(db) as s:
+        m.begin(s, biz, t.OWNER)
+        brand = m.save_brand(s, biz, t.OWNER, {"name": "New Body Gym", "sender_identity": "New Body Gym Ltd"})
+        m.register_mailbox(s, biz, t.OWNER, {"mailbox_id": t.WORKSPACE})
+        m.check_mailbox_health(s, biz, t.OWNER, t.WORKSPACE, resolve=t.dns(t.GOOD_GOOGLE))
+        lia = m.draft_audience(s, biz, t.OWNER, {"brand_id": brand["id"], "description": "Independent gyms",
+                                              "segments": ["gym"], "regions": ["Essex"]}, draft=t.draft_lia)
+        m.approve_audience(s, biz, t.OWNER, lia["id"], {})
+        m.approve_privacy_notice(s, biz, t.OWNER, brand["id"], {"text": t.draft_notice({})})
+        m.create_first_campaign(s, biz, t.OWNER, {"name": "Autumn", "brand_id": brand["id"], "mailbox_id": t.WORKSPACE,
+                                                "compliance_id": lia["id"]}, draft=t.draft_emails)
+    with db.connect() as c:
+        assert c.execute(text("SELECT daily_cap FROM outreach_campaigns")).scalar() == 20
+        assert c.execute(text("SELECT daily_cap FROM outreach_mailboxes")).scalar() == 20
 
 
 def test_the_wizard_no_longer_registers_inboxes_at_five():

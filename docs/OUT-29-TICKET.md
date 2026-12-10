@@ -45,9 +45,9 @@ All four pass SPF, DKIM, DMARC, domain control and From alignment today.
 ## Builder's recommendations, inside Mike's "or recommended timeframe" (flagged for Mike's test review)
 
 - **R1. Days at each step:** 5 a day for the first **5 sending days**, 10 a day for the next **5**, then 20 a day. A sending day is a UK weekday on which the inbox had at least one email accepted (as today). Full warm-up ≈ 3 working weeks, a common cold-email ramp.
-- **R2. The step to 20 is automatic only on a clean record:** today's check passing, not paused, and over the inbox's last 14 UK days: bounces under 2% of its cold emails, no complaints, no failed daily check (the OUT-19 G measures and evidence, `outreach_boost.evidence`). Unsubscribes do not hold the warm-up (they are normal in cold email; the boost still measures them). Otherwise it stays at 10 and the dashboard says why.
+- **R2. The step to 20 is automatic only on a clean record:** today's check passing, not paused, and over the inbox's last 14 UK days: bounces under 2% of its cold emails, no complaints, no failed daily check (the OUT-19 G measures and evidence, `outreach_boost.evidence`). **And it must have actually been sending: at least 20 cold emails accepted in those 14 days** (Codex review 1: no sending is not a clean record). Unsubscribes do not hold the warm-up (they are normal in cold email; the boost still measures them). Otherwise it stays at 10 and the dashboard says why.
 - **R3. 30/40 a day:** the existing OUT-19 G boost, **unchanged** (Mike approved its rules on 30 Oct): the owner opts in once the inbox has had 28 days at 20 with at least 200 clean cold emails and a genuine reply; each later step 14 days; drops back automatically. The only change: an inbox that reached 20 by itself qualifies (the boost no longer needs `health_reviewed_by`). So 30 a day is about 6 weeks after 20.
-- **R4. Trust to switch on automatic sending:** 5 emails in the business approved by the owner and accepted by the provider (any campaign, any inbox).
+- **R4. Trust to switch on automatic sending:** 5 emails in the business approved by an owner and accepted by the provider (any campaign, any inbox). Not counted: automatic sends, failed or unknown outcomes, imported history, anything approved by a non-owner, another business's emails.
 
 ## Part A (RED, tests first)
 
@@ -68,12 +68,13 @@ All four pass SPF, DKIM, DMARC, domain control and From alignment today.
 - `grant_business(owner)`: only the active owner, only once R4 holds; refused 409 "Approve N more emails yourself first".
 - While on, **every** campaign in status `ready` with owner-approved wording sends automatically. Wording edits don't switch it off (OUT-28 E3). The existing per-campaign grants keep working.
 - **Re-read at every send** (as OUT-11): the grantor is still the active owner, the business is entitled, outreach not paused, the switch still on.
-- Switching on **withdraws the waiting cards Aria raised** (`send_outreach`, `proposed_by IS NULL`, no `raised_by`) by dismissing them, so automatic sending can take those emails. Cards the owner raised are left.
-- Switching off (any owner or active member with growth authority, as `revoke`): Aria goes back to raising cards (A4).
+- Switching on **withdraws the waiting cards Aria raised** (this business's `send_outreach` cards in `proposed`, `proposed_by IS NULL`, no `raised_by`, no `automation`) by dismissing them, so automatic sending can take those emails. Cards the owner raised are left.
+- **Switching off is off:** it also removes every OUT-11 per-campaign grant (Codex review 1), so nothing sends automatically afterwards. Aria goes back to raising cards (A4). Who may switch off: as `revoke` today.
+- **Re-read at the claim, under its lock** (as OUT-11's `aria_actions` path does for campaign grants): a switch-off, the owner leaving, lost entitlement or Pause all that happens during the reply search stops that send. A switch-off during a send is never undone by the pace write.
 - **Replies are never automatic** (unchanged).
 - Aria asks once: when R4 first holds and the switch is off, `status_business()` returns `offer: true` until the owner says yes or "not now" (`outreach_autosend_offer_dismissed_at`; offered again after 7 days).
 
-**A4. Cards only for today's room.** `_prepare_cards` raises, per inbox, at most `room = mailbox_daily_cap − cold emails held or sent today on that inbox − open send cards on that inbox`, and never more than the brand's remaining day; follow-ups first, then by `next_due_at`. No room (weekend, before today's check, cap 0): no cards. The rest wait, unchanged, for a later day. With automatic sending on (A3 or a campaign grant), no cards at all (unchanged rule, now business-wide).
+**A4. Cards only for today's room.** `_prepare_cards` raises, per inbox, at most `room = mailbox_daily_cap − cold emails held or sent today on that inbox − open send cards on that inbox`, and never more than the brand's remaining day; the longest-waiting email (`next_due_at`) first. No room (weekend, before today's check, cap 0): no cards. The rest wait, unchanged, for a later day. With automatic sending on (A3 or a campaign grant), no cards at all (unchanged rule, now business-wide).
 
 **A5. The gap.** Automatic sends: at least **90 seconds** apart plus a random 0–30 seconds (`MIN_GAP = 90s`, `RANDOM_GAP = 30s`); `claim_pace` enforces the minimum at the claim. The scheduler calls `run_due` every loop (about 60 seconds), not every 2 minutes.
 
@@ -87,9 +88,10 @@ Status codes unchanged (409).
 
 **A7. Reply content** (opt-out handling, therefore RED).
 - Providers gain `fetch_body(account, provider_message_id) -> {"body_text", "body_html"}` (Gmail `format=full`, reusing `assistant_tools._extract_gmail_body`; Graph already stores bodies).
-- In `outreach_replies` capture, **before** the lock, each candidate message (from a contacted prospect's address) with no `body_text` has its body fetched and stored on its `email_messages` row (12,000 characters at most). Only candidates: no other mail is fetched.
+- In `outreach_replies` capture, **before** the lock, each candidate message (from a contacted prospect's address, in this business) with no `body_text` has its body fetched through the provider of **the account it arrived in** (`outreach_send.get_provider_for_account`) and stored on its `email_messages` row (12,000 characters at most). Only candidates: no other mail is fetched. **Opt-out detection and classification read the whole fetched text**, before it is cut for storage.
 - Then opt-out detection and classification run on the real body, as designed. A fetch that fails leaves the body NULL and the reply goes to the owner as today ("Reply needs owner review"), never guessed.
-- The reply detail (`outreach_read`) fetches a missing body once on view, for replies captured before this fix, and says "Couldn't load this email from <provider> just now" on failure instead of "Original content unavailable".
+- `outreach_replies.original(session, business, reply_id, fetch=None)`: the reply detail (`outreach_read`, API and Aria's tool) calls it when the stored body is missing (replies captured before this fix, or while the provider was down). It fetches once and stores; **if the body now shows an opt-out, the prospect is suppressed then and any waiting email to them withdrawn**, exactly as at capture. On failure: "Couldn't load this email from <provider> just now" instead of "Original content unavailable".
+- Gmail `fetch_body`: `format=full`; the `text/plain` part of a multipart message; HTML-only turned into text; attachments ignored.
 
 ## Part B (AMBER, UI)
 
