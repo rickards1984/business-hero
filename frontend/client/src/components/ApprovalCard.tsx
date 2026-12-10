@@ -70,6 +70,12 @@ function whenText(p: Record<string, any>): string {
   });
 }
 
+/** The first line of an email body, for its one-line summary. */
+export function firstLine(body: unknown): string {
+  const line = String(body ?? '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+  return line.length > 140 ? `${line.slice(0, 137)}…` : line;
+}
+
 export default function ApprovalCard({ proposal, onChanged }: { proposal: Proposal; onChanged?: (card: Proposal) => void }) {
   const assistantName = useAssistantName();
   const { data: me } = useMe();
@@ -81,6 +87,8 @@ export default function ApprovalCard({ proposal, onChanged }: { proposal: Propos
   const [uncertain, setUncertain] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<Record<string, any>>({});
+  // OUT-29 B1: an outreach email is one summary line until the owner opens it.
+  const [expanded, setExpanded] = useState(false);
   useEffect(() => { setCard(proposal); }, [proposal]);
   const outreach = card.action_type === 'send_outreach' || card.action_type === 'reply_outreach';
   const kind = KIND[card.action_type];
@@ -178,15 +186,25 @@ export default function ApprovalCard({ proposal, onChanged }: { proposal: Propos
                 </Box>
               </>
             )}
-            {outreach && <Stack spacing={1}>
-              <Typography>From: {p.from_email} · Mailbox: {p.mailbox_id} · {p.provider}</Typography>
-              <Typography>To: {p.to}</Typography><Typography>CC: {Array.isArray(p.cc) && p.cc.length ? p.cc.join(', ') : 'Off'}</Typography>
-              <Typography>Subject: {p.subject}</Typography>
-              <Typography sx={{ whiteSpace: 'pre-wrap' }}>{p.body}</Typography>
-              <Typography sx={{ whiteSpace: 'pre-wrap' }}>{p.sign_off}</Typography>
-              <Typography sx={{ whiteSpace: 'pre-wrap' }}>{p.footer}</Typography>
-              <Typography variant="caption">Campaign {p.campaign_id} · campaign v{p.campaign_version} · sequence v{p.sequence_version} · step {p.ordinal} · template {p.template_hash}</Typography>
-              <Typography variant="caption">Window: {p.sending_window} · Expires: {card.expires_at}</Typography>
+            {card.action_type === 'send_outreach' && !expanded && (
+              <Stack spacing={0.25} data-testid="outreach-summary">
+                <Typography variant="body2"><strong>{p.to}</strong>{Number.isFinite(Number(p.ordinal)) ? ` · email ${Number(p.ordinal) + 1}` : ''}</Typography>
+                <Typography variant="body2">{p.subject}</Typography>
+                <Typography variant="body2" color="text.secondary" noWrap>{firstLine(p.body)}</Typography>
+                <Button size="small" sx={{ alignSelf: 'flex-start', px: 0 }} onClick={() => setExpanded(true)}>Show full email</Button>
+              </Stack>
+            )}
+            {outreach && (expanded || card.action_type === 'reply_outreach') && <Stack spacing={1}>
+              <Typography variant="body2"><strong>To:</strong> {p.to} · <strong>From:</strong> {p.from_email}</Typography>
+              {Array.isArray(p.cc) && p.cc.length > 0 && <Typography variant="body2"><strong>CC:</strong> {p.cc.join(', ')}</Typography>}
+              <Typography variant="body2"><strong>Subject:</strong> {p.subject}</Typography>
+              <Box sx={{ bgcolor: 'action.hover', borderRadius: 2, p: 1.5 }}>
+                <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>{p.body}</Typography>
+                <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap', mt: 1.5 }}>{p.sign_off}</Typography>
+                <Typography variant="caption" sx={{ whiteSpace: 'pre-wrap', display: 'block', mt: 1.5, color: 'text.secondary' }}>{p.footer}</Typography>
+              </Box>
+              <Typography variant="caption" color="text.secondary">Sends weekdays 9–5 · this card expires {new Date(card.expires_at).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</Typography>
+              {card.action_type === 'send_outreach' && <Button size="small" sx={{ alignSelf: 'flex-start', px: 0 }} onClick={() => setExpanded(false)}>Show less</Button>}
               {card.action_type === 'reply_outreach' && <>
                 {me?.id && p.reply_id && <OutreachReplyCard businessId={me.id} reply={{ id: p.reply_id, mailbox_id: p.mailbox_id, resolution: 'resolved' }} />}
                 {(p.knowledge || []).map((fact: Record<string, any>) => <Box key={fact.id}>

@@ -8,7 +8,19 @@ from sqlmodel import SQLModel, create_engine, Session
 from sqlalchemy import text
 from contextlib import contextmanager
 
-logging.basicConfig(level=logging.INFO)
+NOISY_LOGGERS = ("httpx", "httpcore", "twilio.http_client")
+
+
+def configure_logging() -> None:
+    """OUT-29 Part C: INFO to stdout, because Railway marks everything on
+    stderr as an error; and no per-request lines from the HTTP clients, whose
+    INFO lines carry full URLs (Gmail searches name prospects' addresses)."""
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout, force=True)
+    for name in NOISY_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+configure_logging()
 logger = logging.getLogger(__name__)
 
 SUPABASE_URL = os.getenv("SUPABASE_DATABASE_URL")

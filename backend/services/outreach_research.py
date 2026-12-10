@@ -1362,37 +1362,172 @@ def _run(session, business, compliance_id, holder: dict, *, search: Optional[Cal
     return out
 
 
-def _prepare_cards(session, business, prospect_ids: list) -> list:
+def _today_room(session, business, moment: datetime) -> tuple:
+    """OUT-29 A4: how many more cold emails may go TODAY, per campaign inbox,
+    per brand and per campaign, after what was sent or is held today and the
+    send cards already waiting. An inbox's room is also bounded by what is
+    left of its all-mail safety ceiling (replies included). An inbox that
+    can't send today (paused, today's check not passed, a weekend) has no
+    room. The same limits as the send path (metering.reserve_outreach_usage).
+    Boost levels and settings are read once (Codex code review 1)."""
+    from services import metering, outreach_boost
+    from services.outreach_boost import follow, STEPS, BASE
+    bid = str(business.id)
+    local = moment.astimezone(LONDON)
+    day = local.date().isoformat()
+    settings = send.rows(session, "outreach_settings", bid)
+    boosts = outreach_boost._boosts(session, bid)
+
+    def level(mailbox_id) -> int:
+        lvl = (boosts.get(str(mailbox_id)) or {}).get("level")
+        return int(lvl) if lvl in STEPS else BASE
+    cold = ("FROM outreach_usage_events u JOIN outreach_messages m ON m.business_id = u.business_id "
+            "AND m.id = u.message_id JOIN outreach_campaigns c ON c.business_id = m.business_id AND c.id = m.campaign_id "
+            "WHERE u.business_id = :b AND u.local_send_date = :d AND u.state IN ('reserved', 'committed', 'unknown') "
+            "AND (m.kind IS NULL OR m.kind <> 'bespoke') ")
+    used = {"box": {}, "brand": {}, "campaign": {}}
+    for box, brand, campaign in session.execute(text("SELECT u.mailbox_id, c.brand_id, c.id " + cold), {"b": bid, "d": day}):
+        for kind, key in (("box", box), ("brand", brand), ("campaign", campaign)):
+            used[kind][str(key)] = used[kind].get(str(key), 0) + 1
+    all_mail = {str(r[0]): int(r[1] or 0) for r in session.execute(text(
+        "SELECT scope_id, coalesce(reserved, 0) + coalesce(accepted, 0) + coalesce(unknown, 0) FROM outreach_daily_usage "
+        "WHERE business_id = :b AND scope_type = 'mailbox' AND local_date = :d"), {"b": bid, "d": day})}
+    campaigns = {str(c["id"]): c for c in send.rows(session, "outreach_campaigns", bid)}
+    waiting = {"box": {}, "brand": {}, "campaign": {}}
+    for (raw,) in session.execute(text(
+            "SELECT payload FROM aria_actions WHERE business_id = :bid AND action_type = 'send_outreach' " + send._OPEN),
+            {"bid": bid, "at": send.now()}):
+        c = campaigns.get(str((send.loads(raw) or {}).get("campaign_id")))
+        if c is not None:
+            for kind, key in (("box", c["mailbox_id"]), ("brand", c["brand_id"]), ("campaign", c["id"])):
+                waiting[kind][str(key)] = waiting[kind].get(str(key), 0) + 1
+    room = {"box": {}, "brand": {}, "campaign": {}}
+    boxes = {str(b["mailbox_id"]): b for b in send.rows(session, "outreach_mailboxes", bid)}
+
+    def send_level(mailbox_id) -> int:
+        """As reserve_outreach_usage: the boost applies at warm-up stage 20 only."""
+        b = boxes.get(str(mailbox_id))
+        return level(mailbox_id) if b is not None and b["warmup_stage"] == 20 else BASE
+
+    def sending(mailbox_id) -> bool:
+        """As outreach_boost._sending (brand_level)."""
+        b = boxes.get(str(mailbox_id))
+        return b is not None and b["warmup_stage"] == BASE and bool(b["enabled"]) and not b["pause_reason"]
+    for box in boxes.values():
+        key = str(box["mailbox_id"])
+        health = send.loads(box["health_evidence"]) or {}
+        checked = _parse(box["health_checked_at"])
+        today = checked is not None and checked <= moment and checked.astimezone(LONDON).date() == local.date()
+        lvl = send_level(key)
+        cap = metering.mailbox_daily_cap(box, health, boost=lvl) if today and local.weekday() < 5 else 0
+        ceiling_left = metering.mailbox_ceiling(box, cap, health) - all_mail.get(key, 0) if cap else 0
+        room["box"][key] = min(cap - used["box"].get(key, 0), ceiling_left) - waiting["box"].get(key, 0)
+    business_cap = int(settings[0]["business_daily_cap"]) if settings else 20
+    brand_levels = {}
+    for c in campaigns.values():
+        brand = str(c["brand_id"])
+        if brand not in brand_levels:
+            brand_levels[brand] = max([level(x["mailbox_id"]) for x in campaigns.values()
+                                       if str(x["brand_id"]) == brand and sending(x["mailbox_id"])] + [BASE])
+            limit = follow(min(20, business_cap), brand_levels[brand])
+            room["brand"][brand] = limit - used["brand"].get(brand, 0) - waiting["brand"].get(brand, 0)
+        cid = str(c["id"])
+        room["campaign"][cid] = (follow(c["daily_cap"], send_level(c["mailbox_id"])) - used["campaign"].get(cid, 0)
+                                 - waiting["campaign"].get(cid, 0))
+    session.rollback()
+    return room, campaigns
+
+
+def left_today(room: dict, campaigns: dict) -> int:
+    """How many more cold emails can actually go today across the sending
+    campaigns: the maximum flow from inboxes through campaigns to brands, each
+    bounded by its room (Codex code reviews 1 and 2: a sum overstates it, a
+    greedy pass can understate it)."""
+    edges = {}   # (from, to) -> capacity
+
+    def add(u, v, cap):
+        if cap > 0:
+            edges[(u, v)] = edges.get((u, v), 0) + cap
+            edges.setdefault((v, u), 0)
+    for c in campaigns.values():
+        if c["status"] not in ("ready", "running"):
+            continue
+        box, brand = "box:" + str(c["mailbox_id"]), "brand:" + str(c["brand_id"])
+        add(box, brand, room["campaign"].get(str(c["id"]), 0))
+    for key, cap in room["box"].items():
+        if ("box:" + key) in {u for u, _ in edges}:
+            add("source", "box:" + key, cap)
+    for key, cap in room["brand"].items():
+        if ("brand:" + key) in {v for _, v in edges}:
+            add("brand:" + key, "sink", cap)
+    total = 0
+    while True:   # Edmonds–Karp: a handful of nodes, so a few passes
+        parent, queue = {"source": None}, ["source"]
+        while queue and "sink" not in parent:
+            u = queue.pop(0)
+            for (a, b), cap in edges.items():
+                if a == u and cap > 0 and b not in parent:
+                    parent[b] = u
+                    queue.append(b)
+        if "sink" not in parent:
+            return total
+        path, v = [], "sink"
+        while parent[v] is not None:
+            path.append((parent[v], v))
+            v = parent[v]
+        push = min(edges[e] for e in path)
+        for a, b in path:
+            edges[(a, b)] -= push
+            edges[(b, a)] += push
+        total += push
+
+
+def _prepare_cards(session, business, prospect_ids: list, moment: Optional[datetime] = None) -> list:
     """Decision E: each newly enrolled contact's first email waits on the home
-    page for the owner (or OUT-11's permission). Never sent here."""
+    page for the owner (or OUT-11's permission). Never sent here.
+    OUT-29 A4: only as many cards as today has room for (inbox, brand,
+    campaign), the longest-waiting email first; the rest wait, unchanged, for
+    a later day. With automatic sending on, no cards at all."""
     from services import aria_actions, outreach_autopilot
+    moment = moment or now()
     bid, cards = str(business.id), []
-    for pid in prospect_ids:
-        rows = send.rows(session, "outreach_enrolments", bid, "AND prospect_id = :p AND state = 'active'", {"p": pid})
+    open_for = send.open_card_enrolments(session, bid)
+    session.rollback()
+    due = []
+    for pid in dict.fromkeys(str(p) for p in prospect_ids):
+        for e in send.rows(session, "outreach_enrolments", bid, "AND prospect_id = :p AND state = 'active'", {"p": pid}):
+            if str(e["id"]) not in open_for:
+                due.append(e)
+    session.rollback()
+    due.sort(key=lambda e: (_parse(e["next_due_at"]) or moment, str(e["id"])))
+    room, campaigns = _today_room(session, business, moment)
+    for e in due:
+        c = campaigns.get(str(e["campaign_id"]))
+        if c is None:
+            continue
+        keys = (("box", str(c["mailbox_id"])), ("brand", str(c["brand_id"])), ("campaign", str(c["id"])))
+        if any(room[kind].get(key, 0) <= 0 for kind, key in keys):
+            continue
+        # OUT-11 / OUT-29: a campaign Aria may send by herself gets no card —
+        # a waiting card would block her (she never sends over one).
+        held, _ = outreach_autopilot.valid_grant(session, business, str(e["campaign_id"]))
         session.rollback()
-        for e in rows:
-            if send.open_card(session, bid, e["id"]) is not None:   # OUT-24: indexed, by its enrolment
-                session.rollback()
-                continue
-            session.rollback()
-            # OUT-11: a campaign Aria may send by herself gets no card — a
-            # waiting card would block her (she never sends over one).
-            held, _ = outreach_autopilot.valid_grant(session, business, str(e["campaign_id"]))
-            session.rollback()
-            if held:
-                continue
-            step = next((s for s in send.rows(session, "outreach_sequence_steps", bid,
-                                              "AND campaign_id = :c AND sequence_version = :v",
-                                              {"c": str(e["campaign_id"]), "v": e["sequence_version"]})
-                         if int(s["ordinal"]) == int(e["next_step"])), None)
-            session.rollback()
-            if step is None:
-                continue
-            made = aria_actions.propose(session, business, None, "send_outreach",
-                                        {"campaign_id": str(e["campaign_id"]), "enrolment_id": str(e["id"]),
-                                         "step_id": str(step["id"])})
-            if "proposal" in made:
-                cards.append(made["proposal"]["id"])
+        if held:
+            continue
+        step = next((s for s in send.rows(session, "outreach_sequence_steps", bid,
+                                          "AND campaign_id = :c AND sequence_version = :v",
+                                          {"c": str(e["campaign_id"]), "v": e["sequence_version"]})
+                     if int(s["ordinal"]) == int(e["next_step"])), None)
+        session.rollback()
+        if step is None:
+            continue
+        made = aria_actions.propose(session, business, None, "send_outreach",
+                                    {"campaign_id": str(e["campaign_id"]), "enrolment_id": str(e["id"]),
+                                     "step_id": str(step["id"])})
+        if "proposal" in made:
+            cards.append(made["proposal"]["id"])
+            for kind, key in keys:
+                room[kind][key] = room[kind].get(key, 0) - 1
     return cards
 
 
@@ -1406,7 +1541,7 @@ def prepare_due_cards(session, business, moment: Optional[datetime] = None) -> l
                                                     "AND state = 'active' AND takeover_at IS NULL")
            if _parse(e["next_due_at"]) and _parse(e["next_due_at"]) <= moment]
     session.rollback()
-    return _prepare_cards(session, business, list(dict.fromkeys(due)))
+    return _prepare_cards(session, business, list(dict.fromkeys(due)), moment)
 
 
 def summary(business, out: dict) -> str:

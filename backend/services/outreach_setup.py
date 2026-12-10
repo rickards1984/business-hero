@@ -282,7 +282,7 @@ def register_mailbox(session, business, user, data: dict) -> dict:
     bid = str(business.id)
     account = send.one(session, "email_accounts", bid, data.get("mailbox_id"), True)
     given = data.get("daily_cap")
-    cap = int(given or 5)
+    cap = int(given or 20)    # OUT-29 A2: no extra limit unless the owner sets one; the warm-up decides
     send.require(1 <= cap <= 20, "A daily cap is 1–20", 422)
     found = send.rows(session, "outreach_mailboxes", bid, "AND mailbox_id = :m", {"m": str(account["id"])}, True)
     if found:
@@ -730,6 +730,9 @@ def _apply_health(session, bid: str, row: dict, result: dict, moment: datetime, 
         outreach_boost.reset(session, bid, row["mailbox_id"], moment, "failed daily check")   # a pause: back to 20
     else:
         outreach_boost.review(session, bid, row["mailbox_id"], moment)
+        # OUT-29 A1: a clean inbox at 10 a day steps up to 20 by itself.
+        from services import outreach_warmup
+        outreach_warmup.step(session, bid, row["mailbox_id"], moment)
 
 
 def check_mailbox_health(session, business, user, mailbox_id, *, resolve: Callable = dns_txt) -> dict:
@@ -1147,7 +1150,7 @@ def create_first_campaign(session, business, user, data: dict, *, draft: Callabl
     send.require(rules and hashlib.sha256(_canonical(rules).encode()).hexdigest() == lia["audience_hash"],
                  "The approved audience's details are unavailable", 409)
     name = _clean(data.get("name"), "Campaign name", 120)
-    cap = int(data.get("daily_cap") or 5)
+    cap = int(data.get("daily_cap") or 20)    # OUT-29 A2: the warm-up and the brand's limit decide
     send.require(1 <= cap <= 20, "A daily cap is 1–20", 422)
     profile = (_settings_doc(session, bid).get(PROFILE_KEY) or {}).get(str(brand["id"]), {})
     emails = _ai_draft(session, business, draft, {"business": getattr(business, "name", None), "brand": brand["name"],

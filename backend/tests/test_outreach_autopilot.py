@@ -190,10 +190,11 @@ def test_the_window_and_every_send_rule_still_apply(h):
 
 
 def test_sends_are_spread_out_never_bunched(h):
-    """Decision C: at least 6 minutes apart, plus up to 6 more at random."""
+    """Decision C, as changed by Mike on 10 Dec 2026 (OUT-29 D3): at least 90
+    seconds apart, plus up to 30 more at random."""
     granted(h)
     assert send(h)["sent"]
-    second = send(h, moment=NOW + timedelta(minutes=2))
+    second = send(h, moment=NOW + timedelta(seconds=60))
     assert second["sent"] is None and "minute" in second["waiting"]
     later = send(h, moment=NOW + timedelta(minutes=13), rng=lambda: 0.99)
     assert later["sent"] is None and "minute" not in (later["waiting"] or ""), "nothing else due, not pace"
@@ -225,12 +226,15 @@ def test_a_card_the_owner_taps_still_works_with_autopilot_on(h):
     assert sends(h) == 1
 
 
-def test_the_scheduler_runs_it_every_two_minutes_off_the_loop():
+def test_the_scheduler_runs_it_every_loop_off_the_loop():
+    """OUT-29 A5: every scheduler loop (about a minute), not every 2 minutes,
+    so the 90–120 second gap is what spaces the sends."""
     autopilot()
     import inspect
     from services import briefing_scheduler
     source = inspect.getsource(briefing_scheduler._run_outreach_autopilot_if_due)
-    assert "outreach_autopilot.run_due" in source and "to_thread" in source and "minutes=2" in source
+    assert "outreach_autopilot.run_due" in source and "to_thread" in source
+    assert "OUTREACH_AUTOPILOT_EVERY" in source and briefing_scheduler.OUTREACH_AUTOPILOT_EVERY <= timedelta(seconds=60)
     assert "_run_outreach_autopilot_if_due()" in inspect.getsource(briefing_scheduler._scheduler_loop)
 
 
@@ -343,7 +347,7 @@ def test_the_pace_slot_is_reserved_from_the_current_time_not_a_stale_one(h, monk
     assert m.send_next(h.s, h.b, CAMPAIGN, moment=NOW, rng=lambda: 0.0)["sent"]   # stale moment passed in
     doc = json.loads(h.s.execute(text("SELECT settings FROM business_settings WHERE business_id = :b"), {"b": A}).scalar())
     from services.chase_replies import _parse
-    assert _parse(doc["outreach_autopilot_pace"]["next_at"]) >= later + timedelta(minutes=6)
+    assert _parse(doc["outreach_autopilot_pace"]["next_at"]) >= later + m.MIN_GAP
 
 
 def test_run_due_reads_the_clock_for_each_business():
@@ -403,16 +407,17 @@ def test_an_attempt_delayed_after_reserving_cannot_send_beside_a_newer_one(h, mo
 
 def test_an_attempt_whose_slot_expired_while_waiting_does_not_send(h, monkeypatch):
     """Delayed after the search, waiting for the lock: by the claim its slot
-    (12:00 + 6 minutes) has gone, so it stands down and gives the slot back."""
+    (12:00 + the minimum gap, 90 seconds since OUT-29) has gone, so it stands
+    down and gives the slot back."""
     m = autopilot()
     granted(h)
     at = clock(h, monkeypatch)
     real = h.m.search_before_claim
 
     def slow(*args, **kwargs):
-        at[0] = NOW + timedelta(minutes=5)
+        at[0] = NOW + timedelta(seconds=75)
         out = real(*args, **kwargs)
-        at[0] = NOW + timedelta(minutes=6, seconds=30)    # lock finally acquired
+        at[0] = NOW + timedelta(seconds=95)    # lock finally acquired
         return out
     monkeypatch.setattr(h.m, "search_before_claim", slow)
     out = m.send_next(h.s, h.b, CAMPAIGN, rng=lambda: 0.0)
@@ -423,7 +428,7 @@ def test_an_attempt_whose_slot_expired_while_waiting_does_not_send(h, monkeypatc
 
 def test_two_automatic_claims_are_never_closer_than_the_minimum_gap(h, monkeypatch):
     """Even if the pace slot is cleared or reset, the claim itself refuses a
-    send within 6 minutes of the last automatic claim."""
+    send within the minimum gap (90 seconds, OUT-29) of the last automatic claim."""
     m = autopilot()
     granted(h)
     another_recipient(h)
@@ -433,7 +438,7 @@ def test_two_automatic_claims_are_never_closer_than_the_minimum_gap(h, monkeypat
     doc["outreach_autopilot_pace"].pop("next_at")         # as if the slot were lost
     h.s.execute(text("UPDATE business_settings SET settings = :s WHERE business_id = :b"), {"s": json.dumps(doc), "b": A})
     h.s.commit()
-    at[0] = NOW + timedelta(minutes=3)
+    at[0] = NOW + timedelta(seconds=60)
     out = m.send_next(h.s, h.b, CAMPAIGN, rng=lambda: 0.0)
     assert out["sent"] is None and len(h.p.sends) == 1
     at[0] = NOW + timedelta(minutes=13)

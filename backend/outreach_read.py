@@ -4,6 +4,7 @@ Only fixed table/column/predicate literals enter SQL. Values always bind, and
 no ORM tables are registered. Retention redaction is minimization, not erasure.
 """
 
+import logging
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -310,6 +311,16 @@ def _read(session, read, arguments, business_id):
         item["original_received_at"] = _utc(original["received_at"]).isoformat() if original and original["received_at"] else None
         item["original_status"] = "available" if original and original["body_text"] else "unavailable"
         item["original_message"] = "Stored original message." if original and original["body_text"] else "Original content unavailable."
+        if original and not original["body_text"]:
+            # OUT-29 A7: Gmail sync keeps metadata only; fetch this reply's words once.
+            try:
+                from services import outreach_replies
+                fetched = outreach_replies.original(session, _load_business(session, business_id), reply_id=item["id"])
+                item.update(body_text=fetched["body_text"], original_status=fetched["status"],
+                            original_message=fetched["message"])
+            except Exception:
+                session.rollback()
+                logging.getLogger(__name__).warning("Outreach reply body could not be fetched for the reply screen")
         enrolment_params = {"business_id": str(business_id), "prospect_id": item["prospect_id"]}
         item["enrolments_total"] = _count(session, "outreach_enrolments",
             "business_id=:business_id AND prospect_id=:prospect_id", enrolment_params)
