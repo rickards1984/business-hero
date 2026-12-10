@@ -385,9 +385,10 @@ def scan(session, business, *, classify=None, moment=None, fetch=None):
         if fetched is not None and not incoming.get('body_text'):
             _keep_body(session, bid, incoming['id'], fetched)
             incoming = {**incoming, 'body_text': fetched[:BODY_KEPT]}
-        own = own_words(fetched if fetched is not None else incoming.get('body_text'), ours)
-        optout = bool(OPT_OUT.search(own))
-        too_long = len(own) > CLASSIFY_LIMIT
+        # Not `own`: that name holds this business's inbox addresses (Codex code review 3).
+        sender_words = own_words(fetched if fetched is not None else incoming.get('body_text'), ours)
+        optout = bool(OPT_OUT.search(sender_words))
+        too_long = len(sender_words) > CLASSIFY_LIMIT
         for candidate, _ in candidates:
             if optout:
                 _suppress(session, bid, candidate, 'unsubscribe', moment)

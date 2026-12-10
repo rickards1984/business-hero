@@ -373,3 +373,17 @@ def test_gmail_html_keeps_words_after_the_quote(monkeypatch):
     provider, _, _ = _gmail(monkeypatch, {"id": "gm-4", "payload": {"mimeType": "text/html", "body": {"data": enc(html)}}})
     out = provider.fetch_body(object(), "gm-4")["body_text"]
     assert "Please remove me." in out and "Previous offer" not in out
+
+
+def test_two_replies_from_one_person_in_one_scan_are_both_captured(r):
+    """Code review 3, finding 12: the first reply's words must never stand in
+    for the inbox addresses when the second is read: its opt-out counts now."""
+    first, first_pm = incoming(r, ident="first")
+    second, second_pm = incoming(r, ident="second")
+    r.s.execute(text("UPDATE email_messages SET received_at = :t WHERE id = :i"),
+                {"t": "2026-10-23T10:00:00+00:00", "i": first})
+    r.s.commit()
+    scan(r, Fetch({first_pm: "My email is person@example.invalid. Can you call me?",
+                   second_pm: "Please remove me from your list."}))
+    assert r.s.execute(text("SELECT count(*) FROM outreach_replies WHERE business_id = :b"), {"b": A}).scalar_one() == 2
+    assert state(r) == "suppressed"
