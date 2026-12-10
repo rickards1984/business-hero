@@ -480,3 +480,59 @@ def aria(business_id, arguments: dict) -> dict:
             session.rollback()
     except send.ActionRefused as exc:
         return {"status_code": exc.status_code, "error": exc.detail}
+
+
+def today(session, business, moment: Optional[datetime] = None) -> dict:
+    """OUT-29 B2 (Mike, 10 Dec 2026: "a summary of the campaign/sends in the
+    dashboard each day"): per campaign inbox, what went today against its
+    limit, what sets the limit and the next step; replies and bounces today;
+    whether Aria sends by herself; how many emails wait for the owner and how
+    many can still go today. Read-only; tenant-scoped on every table."""
+    from services import outreach_autopilot, outreach_research, outreach_warmup
+    moment = moment or now()
+    bid = str(business.id)
+    local = moment.astimezone(_london())
+    day = local.date().isoformat()
+    start = datetime(local.year, local.month, local.day, tzinfo=_london())
+    sent = {}
+    for mailbox, n in session.execute(text(
+            "SELECT u.mailbox_id, count(*) FROM outreach_usage_events u JOIN outreach_messages m "
+            "ON m.business_id = u.business_id AND m.id = u.message_id WHERE u.business_id = :b "
+            "AND u.local_send_date = :d AND u.state = 'committed' AND (m.kind IS NULL OR m.kind <> 'bespoke') "
+            "GROUP BY u.mailbox_id"), {"b": bid, "d": day}):
+        sent[str(mailbox)] = int(n)
+    replies = {"human": 0, "bounces": 0}
+    for (category, received) in session.execute(text(
+            "SELECT category, received_at FROM outreach_replies WHERE business_id = :b"), {"b": bid}):
+        when = send._parse(received)
+        if when is None or when < start or when > moment:
+            continue
+        if category == "bounce":
+            replies["bounces"] += 1
+        elif category in HUMAN:
+            replies["human"] += 1
+    session.rollback()
+    inboxes = []
+    for box in send.rows(session, "outreach_mailboxes", bid):
+        address = session.execute(text("SELECT email_address FROM email_accounts WHERE business_id = :b AND id = :m"),
+                                  {"b": bid, "m": str(box["mailbox_id"])}).scalar()
+        session.rollback()
+        status = outreach_warmup.status(session, bid, box["mailbox_id"], moment)
+        stepped_today = [s for s in status["steps"] if str(s.get("at", ""))[:10] == day]
+        inboxes.append({"mailbox_id": str(box["mailbox_id"]), "address": address,
+                        "sent_today": sent.get(str(box["mailbox_id"]), 0), "limit": status["limit"],
+                        "binding": status["binding"], "stage": status["stage"], "next": status["next"],
+                        "holding": status["unmet"] if status["stage"] == 10 and status["next"]
+                        and status["next"]["sending_days_to_go"] == 0 else [],
+                        "stepped_today": [s["to"] for s in stepped_today],
+                        "own_limit": int(box["daily_cap"] or 20)})
+    room, _ = outreach_research._today_room(session, business, moment)
+    waiting = int(session.execute(text(
+        "SELECT count(*) FROM aria_actions WHERE business_id = :b AND action_type = 'send_outreach' "
+        "AND status = 'proposed' AND expires_at > :at"), {"b": bid, "at": send.now()}).scalar() or 0)
+    session.rollback()
+    autosend = outreach_autopilot.status_business(session, business)
+    return {"as_of": moment.isoformat(), "inboxes": inboxes, "sent_today": sum(sent.values()),
+            "replies_today": replies["human"], "bounces_today": replies["bounces"],
+            "waiting_for_you": waiting, "room_left_today": max(0, sum(v for v in room["box"].values() if v > 0)),
+            "autosend": {k: autosend[k] for k in ("on", "valid", "offer", "needed", "earned")}}

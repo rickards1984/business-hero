@@ -4,6 +4,7 @@
 .home-section { display: flex; flex-direction: column; gap: 14px; }
 .home-section-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
 .home-section-head h2 { margin: 0; font-size: 18px; font-weight: 700; color: hsl(var(--foreground)); }
+.home-subhead { margin: 4px 0 10px; font-size: 14px; font-weight: 700; color: hsl(var(--muted-foreground)); }
 .home-section-head span { font-size: 13px; color: hsl(var(--muted-foreground)); }
 .home-empty { padding: 18px 20px; border-radius: 16px; border: 1px dashed hsl(var(--border)); color: hsl(var(--muted-foreground));
   font-size: 14px; line-height: 1.5; }

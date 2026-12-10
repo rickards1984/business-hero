@@ -699,7 +699,8 @@ def mailbox_daily_cap(box, health=None, boost=20) -> int:
     days = box['sending_days'] or 0
     stage = 5 if days < 5 else 10
     if box['warmup_stage'] == 20:
-        if not (days >= 10 and box['health_reviewed_by'] and box['health_reviewed_at']):
+        # OUT-29 A1: reached by itself (health_reviewed_at records when; no owner review needed).
+        if not (days >= 10 and box['health_reviewed_at']):
             return 0
         stage = 20
     if box['warmup_stage'] > stage:
@@ -775,29 +776,39 @@ def reserve_outreach_usage(session, business, *, operation_key, mailbox_id, pros
     bid = str(business.id)
     lock_outreach_usage(session, business, moment=moment)
     period = period_for(moment)
-    require(not rows(session, 'outreach_usage_events', bid, 'AND operation_key=:k', {'k': operation_key}))
+    require(not rows(session, 'outreach_usage_events', bid, 'AND operation_key=:k', {'k': operation_key}),
+            'This email has already been sent or is being sent')
     settings = one(session, 'outreach_settings', bid, lock=True)
     mailboxes = rows(session, 'outreach_mailboxes', bid, 'AND mailbox_id=:m', {'m': mailbox_id}, True)
-    require(len(mailboxes) == 1)
+    require(len(mailboxes) == 1, "This inbox isn't set up for outreach")
     box = mailboxes[0]
+    name = _inbox_name(session, bid, mailbox_id)
     local = moment.astimezone(LONDON)
     health = loads(box['health_evidence']) or {}
-    require(box['enabled'] and not box['pause_reason'] and box['health_status'] == 'pass' and
-            _parse(box['health_checked_at']) and _parse(box['health_checked_at']) <= moment and
-            _parse(box['health_checked_at']).astimezone(LONDON).date() == local.date())
-    require(health.get('domain_control') is True and health.get('from_aligned') is True and
-            all(health.get(k) == 'pass' for k in ('spf', 'dkim', 'dmarc')))
+    # OUT-29 A6: each refusal says what is wrong and with which inbox.
+    require(box['enabled'] and not box['pause_reason'],
+            f"{name} is paused: {box['pause_reason'] or 'switched off in outreach settings'}")
+    checked = _parse(box['health_checked_at'])
+    require(checked and checked <= moment and checked.astimezone(LONDON).date() == local.date(),
+            f"Today's inbox check for {name} hasn't run yet: it runs from 7am on weekdays")
+    failing = [label for key, label in (('spf', 'SPF'), ('dkim', 'DKIM'), ('dmarc', 'DMARC'))
+               if health.get(key) != 'pass']
+    failing += [label for key, label in (('domain_control', 'domain'), ('from_aligned', 'From address'))
+                if health.get(key) is not True]
+    require(box['health_status'] == 'pass' and not failing,
+            f"{name} failed today's inbox check: {', '.join(failing) or 'see outreach settings'}")
     days = box['sending_days'] or 0
     stage = 5 if days < 5 else 10
+    inconsistent = f"{name}'s warm-up record doesn't add up; it can't send until support checks it"
     if box['warmup_stage'] == 20:
-        require(days >= 10 and box['health_reviewed_by'] and box['health_reviewed_at'])
+        require(days >= 10 and box['health_reviewed_at'], inconsistent)
         stage = 20
-    require(box['warmup_stage'] <= stage)
+    require(box['warmup_stage'] <= stage, inconsistent)
     # One number for the send path and research (OUT-19 D), with the boost (G).
     from services import outreach_boost
     boost = outreach_boost.level(session, bid, mailbox_id) if box['warmup_stage'] == 20 else 20
     cap = mailbox_daily_cap(box, health, boost=boost)
-    require(cap > 0)
+    require(cap > 0, f"{name} has no sending allowance today")
     message = one(session, 'outreach_messages', bid, message_id)
     campaign = one(session, 'outreach_campaigns', bid, message['campaign_id'])
     start = local.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -813,7 +824,8 @@ def reserve_outreach_usage(session, business, *, operation_key, mailbox_id, pros
         require(outreach_billing.brand_live(session, bid, campaign['brand_id'], moment),
                 'This brand is waiting for payment')
         _cold_limits(session, bid, campaign, settings, mailbox_id, cap, local, cold, boost=boost,
-                     brand_boost=outreach_boost.brand_level(session, bid, campaign['brand_id']))
+                     brand_boost=outreach_boost.brand_level(session, bid, campaign['brand_id']),
+                     inbox=(name, box, health))
     for scope, scope_id, limit in (('business', bid, None), ('mailbox', mailbox_id, mailbox_ceiling(box, cap, health))):
         usage = rows(session, 'outreach_daily_usage', bid, 'AND scope_type=:s AND scope_id=:i AND local_date=:d',
                      {'s': scope, 'i': scope_id, 'd': local.date().isoformat()}, True)
@@ -824,7 +836,8 @@ def reserve_outreach_usage(session, business, *, operation_key, mailbox_id, pros
         u = usage[0]
         if limit is not None:
             require(sum(u[k] or 0 for k in ('reserved', 'accepted', 'unknown')) < limit,
-                    "This inbox has reached today's safety ceiling" if reply else 'Daily outreach capacity exhausted')
+                    f"{name} has reached today's safety ceiling ({limit} emails including replies). "
+                    "It goes again tomorrow.")
         session.execute(text('UPDATE outreach_daily_usage SET reserved=reserved+1 WHERE business_id=:b AND id=:id'), {'b': bid, 'id': u['id']})
     month_start = start.replace(day=1)
     month_end = (month_start.replace(day=28) + timedelta(days=4)).replace(day=1)
@@ -835,7 +848,15 @@ def reserve_outreach_usage(session, business, *, operation_key, mailbox_id, pros
     _outreach_delta(session, bid, OUTREACH_HELD, period, 1)
 
 
-def _cold_limits(session, bid, campaign, settings, mailbox_id, cap, local, cold, boost=20, brand_boost=20):
+def _inbox_name(session, bid, mailbox_id) -> str:
+    """The inbox's address, for messages the owner reads."""
+    address = session.execute(text("SELECT email_address FROM email_accounts WHERE business_id = :b AND id = :m"),
+                              {'b': str(bid), 'm': str(mailbox_id)}).scalar()
+    return str(address) if address else 'This inbox'
+
+
+def _cold_limits(session, bid, campaign, settings, mailbox_id, cap, local, cold, boost=20, brand_boost=20,
+                 inbox=None):
     """The limits on cold emails (initial and follow-ups), each counted from
     this UK day's held and sent cold emails, under the business lock. With a
     boost (OUT-19 G), a campaign or brand limit left at 20 follows it; one the
@@ -847,7 +868,9 @@ def _cold_limits(session, bid, campaign, settings, mailbox_id, cap, local, cold,
         "SELECT count(*) FROM outreach_usage_events u JOIN outreach_messages m ON m.business_id=u.business_id AND m.id=u.message_id "
         "WHERE u.business_id=:b AND m.campaign_id=:c AND u.local_send_date=:d AND u.state IN ('reserved','committed','unknown') " + cold),
         {'b': bid, 'c': campaign['id'], 'd': local.date().isoformat()}).scalar()
-    require(count < follow(campaign['daily_cap'], boost), 'Campaign daily capacity exhausted')
+    campaign_limit = follow(campaign['daily_cap'], boost)
+    require(count < campaign_limit,
+            f"This campaign has sent today's {campaign_limit} (this campaign's limit). It goes again tomorrow.")
     # OUT-18 (Mike, Option A): the daily limit of new emails is PER BRAND —
     # 20, or the owner's lower business_daily_cap — counted like the campaign
     # cap from this UK day's held and sent emails, under the business lock.
@@ -859,7 +882,8 @@ def _cold_limits(session, bid, campaign, settings, mailbox_id, cap, local, cold,
     # The brand's limit follows the highest boost among its sending inboxes:
     # one policy with research (outreach_boost.brand_level).
     daily_limit = follow(min(20, settings['business_daily_cap']), brand_boost)
-    require(brand_count < daily_limit, 'Daily outreach capacity for this brand exhausted')
+    require(brand_count < daily_limit,
+            f"This brand has sent today's {daily_limit} (the brand's daily limit). It goes again tomorrow.")
     # The monthly allowance is per brand too (Mike, 25 Oct 2026): the daily
     # limit times this UK month's weekdays, so no brand runs out mid-campaign.
     # The business-wide sent/held meters are still kept for reporting.
@@ -870,13 +894,21 @@ def _cold_limits(session, bid, campaign, settings, mailbox_id, cap, local, cold,
         "WHERE u.business_id=:b AND c.brand_id=:br AND u.local_send_date>=:first AND u.local_send_date<:following "
         "AND u.state IN ('reserved','committed','unknown') " + cold),
         {'b': bid, 'br': str(campaign['brand_id']), 'first': first.isoformat(), 'following': following.isoformat()}).scalar()
-    require(month_count < daily_limit * weekdays, 'Monthly outreach allowance for this brand exhausted')
+    require(month_count < daily_limit * weekdays,
+            f"Monthly outreach allowance for this brand used up ({daily_limit * weekdays} this month). "
+            "It goes again next month.")
     # The inbox's warm-up limit is for cold emails; replies have the ceiling.
     on_box = session.execute(text(
         "SELECT count(*) FROM outreach_usage_events u JOIN outreach_messages m ON m.business_id=u.business_id AND m.id=u.message_id "
         "WHERE u.business_id=:b AND u.mailbox_id=:mb AND u.local_send_date=:d AND u.state IN ('reserved','committed','unknown') " + cold),
         {'b': bid, 'mb': str(mailbox_id), 'd': local.date().isoformat()}).scalar()
-    require(on_box < cap, 'Daily outreach capacity exhausted')
+    name, label = 'This inbox', 'warm-up limit'
+    if inbox is not None:
+        from services.outreach_warmup import limit_and_reason
+        name, (_, reason) = inbox[0], limit_and_reason(inbox[1], inbox[2], boost)
+        label = {'your limit': 'your limit for this inbox', 'provider': "the email provider's limit"}.get(
+            reason, 'warm-up limit')
+    require(on_box < cap, f"{name} has sent today's {cap} ({label}). It goes again tomorrow.")
 
 
 def settle_outreach_usage(session, business, *, operation_key, outcome, evidence):

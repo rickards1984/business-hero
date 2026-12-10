@@ -366,6 +366,9 @@ def test_switching_on_withdraws_only_arias_own_waiting_cards(h):
     assert status_of(h, arias["id"]) == "dismissed"
     assert [status_of(h, c) for c in (owners["id"], tap, marked, executing, foreign)] == \
         ["proposed", "proposed", "proposed", "executing", "proposed"]
+    # The harness's fake provider asserts exactly one card is mid-send: retire the synthetic one.
+    h.s.execute(text("UPDATE aria_actions SET status = 'done' WHERE id = :id"), {"id": executing})
+    h.s.commit()
     out = autopilot.send_next(h.s, h.b, CAMPAIGN, moment=NOW, rng=lambda: 0.0)
     assert out["sent"] and len(h.p.sends) == 1
     sent = json.loads(h.s.execute(text("SELECT payload FROM aria_actions WHERE id = :id"), {"id": out["sent"]}).scalar())

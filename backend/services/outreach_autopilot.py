@@ -1,4 +1,5 @@
-"""OUT-11 — auto-approve outreach (docs/OUT-11-TICKET.md).
+"""OUT-11 — auto-approve outreach (docs/OUT-11-TICKET.md); OUT-29 A3/A5 —
+one switch for the whole business and a 90–120 second gap (docs/OUT-29-TICKET.md).
 
 A standing permission, per campaign, that the owner grants once trust is
 earned (5 emails approved by hand and accepted). While valid, Aria prepares
@@ -24,10 +25,14 @@ from services import outreach_setup as setup
 from services.chase_replies import _parse
 
 KEY, PACE_KEY = "outreach_autopilot", "outreach_autopilot_pace"
+BUSINESS_KEY, OFFER_KEY = "outreach_autosend", "outreach_autosend_offer_dismissed_at"   # OUT-29 A3
+OFFER_AGAIN = timedelta(days=7)
+SENDING = ("ready", "running")
 PACE_TOKEN = "outreach_autopilot_pace_token"   # session.info: the slot this attempt reserved
 MARKER = "outreach_autopilot"
 TRUST_NEEDED = 5                                   # decision A
-MIN_GAP, RANDOM_GAP = timedelta(minutes=6), timedelta(minutes=6)   # decision C
+# Decision C, changed by Mike on 10 Dec 2026 (OUT-29 D3): 90–120 seconds apart.
+MIN_GAP, RANDOM_GAP = timedelta(seconds=90), timedelta(seconds=30)
 LONDON = ZoneInfo("Europe/London")
 refuse = setup.refuse
 
@@ -75,6 +80,9 @@ def valid_grant(session, business, campaign_id, *, lock: bool = False):
     """(grant, None) when the permission still holds RIGHT NOW, else
     (None, reason). Never trusts anything cached."""
     bid = str(business.id)
+    whole = _business_grant(session, bid)
+    if whole:
+        return _valid_business_grant(session, business, whole, campaign_id, lock=lock)
     grant = _grants(session, bid).get(str(campaign_id))
     if not grant:
         return None, "Automatic sending is off for this campaign"
@@ -92,6 +100,128 @@ def valid_grant(session, business, campaign_id, *, lock: bool = False):
     if not _entitled(session, bid):
         return None, "Outreach isn't switched on for this business"
     return grant, None
+
+
+def _business_grant(session, bid: str) -> Optional[dict]:
+    grant = setup._settings_doc(session, bid).get(BUSINESS_KEY) or {}
+    return dict(grant) if grant.get("on") and grant.get("granted_by") else None
+
+
+def _valid_business_grant(session, business, whole: dict, campaign_id, *, lock: bool = False):
+    """OUT-29 A3: the business-wide switch, re-read FRESH like a campaign
+    grant: the grantor still this business's active owner, the business
+    entitled, and the campaign this business's, ready, with approved wording
+    (OUT-28 E3: an edit the owner saved is approved; it doesn't switch off)."""
+    bid = str(business.id)
+    found = send.rows(session, "outreach_campaigns", bid, "AND id = :c", {"c": str(campaign_id)}, lock)
+    if not found:
+        return None, "Campaign unavailable"
+    if found[0]["status"] not in SENDING:
+        return None, "This campaign isn't ready to send"
+    owner = SimpleNamespace(id=bid)
+    if not aria_actions._is_active_owner(session, owner, whole["granted_by"], lock=lock):
+        return None, "The owner who switched on automatic sending is no longer the active owner"
+    if not _entitled(session, bid):
+        return None, "Outreach isn't switched on for this business"
+    return {**whole, "scope": "business", "campaign_id": str(campaign_id)}, None
+
+
+def manual_accepted_business(session, bid: str) -> int:
+    """R4: emails in THIS business approved by an owner by hand and accepted
+    by the provider, in any campaign and inbox. Automatic sends, failed or
+    unknown outcomes, imported history and a non-owner's approval never count."""
+    owners = {str(u) for (u,) in session.execute(text(
+        "SELECT user_id FROM business_members WHERE business_id = :b AND role = 'owner'"), {"b": bid})}
+    count = 0
+    for (snapshot,) in session.execute(text(
+            "SELECT authority_snapshot FROM outreach_messages WHERE business_id = :b "
+            "AND direction = 'outbound' AND origin = 'live' AND state = 'accepted'"), {"b": bid}):
+        snap = send.loads(snapshot) or {}
+        if snap.get("user_id") and not snap.get("automation") and str(snap["user_id"]) in owners:
+            count += 1
+    return count
+
+
+def grant_business(session, business, user) -> dict:
+    """The owner switches on automatic sending for the whole business, once
+    they have approved TRUST_NEEDED emails themselves. Aria's own waiting
+    cards are then withdrawn so she can send those emails herself."""
+    setup._authority(session, business, user)
+    bid = str(business.id)
+    earned = manual_accepted_business(session, bid)
+    if earned < TRUST_NEEDED:
+        more = TRUST_NEEDED - earned
+        refuse(409, f"Approve {more} more email{'' if more == 1 else 's'} yourself first")
+    doc = setup._settings_doc(session, bid)
+    moment = now()
+    doc[BUSINESS_KEY] = {"on": True, "granted_by": str(user), "granted_at": moment.isoformat()}
+    doc.pop(OFFER_KEY, None)
+    setup._save_settings_doc(session, bid, doc)
+    session.commit()
+    withdrawn = _withdraw_arias_cards(session, business)
+    return {"on": True, "granted_at": moment.isoformat(), "withdrawn": withdrawn}
+
+
+def _withdraw_arias_cards(session, business) -> int:
+    """This business's waiting send cards that Aria raised for a tap: not the
+    owner's, not an automation's own, not one being sent."""
+    bid, gone = str(business.id), 0
+    rows = session.execute(text(
+        "SELECT id, payload FROM aria_actions WHERE business_id = :b AND action_type = 'send_outreach' "
+        "AND status = 'proposed' AND proposed_by IS NULL"), {"b": bid}).fetchall()
+    session.rollback()
+    for ident, raw in rows:
+        payload = send.loads(raw) or {}
+        if payload.get("raised_by") or payload.get("automation"):
+            continue
+        try:
+            aria_actions.dismiss(session, business, str(ident))
+            gone += 1
+        except aria_actions.ActionRefused:
+            session.rollback()
+    return gone
+
+
+def revoke_business(session, business, user) -> dict:
+    """Off is off: the business switch and every OUT-11 campaign grant."""
+    setup._authority(session, business, user, growth=False)
+    bid = str(business.id)
+    doc = setup._settings_doc(session, bid)
+    doc.pop(BUSINESS_KEY, None)
+    doc.pop(KEY, None)
+    setup._save_settings_doc(session, bid, doc)
+    session.commit()
+    return {"on": False}
+
+
+def dismiss_offer(session, business, user) -> dict:
+    """The owner says "not now" to Aria's ask; she asks again in a week."""
+    setup._authority(session, business, user, growth=False)
+    bid = str(business.id)
+    doc = setup._settings_doc(session, bid)
+    doc[OFFER_KEY] = now().isoformat()
+    setup._save_settings_doc(session, bid, doc)
+    session.commit()
+    return {"offer": False}
+
+
+def status_business(session, business) -> dict:
+    bid = str(business.id)
+    doc = setup._settings_doc(session, bid)
+    whole = _business_grant(session, bid)
+    earned = manual_accepted_business(session, bid)
+    valid, reason = None, None
+    if whole:
+        owner = SimpleNamespace(id=bid)
+        valid = aria_actions._is_active_owner(session, owner, whole["granted_by"]) and _entitled(session, bid)
+        reason = None if valid else "The owner who switched it on is no longer the active owner, or outreach is off"
+    dismissed = _parse(doc.get(OFFER_KEY))
+    offer = (not whole and earned >= TRUST_NEEDED
+             and (dismissed is None or now() - dismissed >= OFFER_AGAIN))
+    session.rollback()
+    return {"on": bool(whole), "valid": bool(valid), "reason": reason, "earned": earned,
+            "needed": max(0, TRUST_NEEDED - earned), "offer": offer,
+            "granted_by": (whole or {}).get("granted_by"), "granted_at": (whole or {}).get("granted_at")}
 
 
 def grant(session, business, user, campaign_id, data: dict) -> dict:
@@ -292,7 +422,17 @@ def run_due(session, *, moment: Optional[datetime] = None) -> list:
     rows = session.execute(text("SELECT business_id, settings FROM business_settings")).fetchall()
     session.rollback()
     for bid, raw in rows:
-        grants = (send.loads(raw) or {}).get(KEY) or {}
+        doc = send.loads(raw) or {}
+        grants = dict(doc.get(KEY) or {})
+        whole = doc.get(BUSINESS_KEY) or {}
+        if whole.get("on"):
+            # OUT-29 A3: every sending campaign of this business; valid_grant
+            # re-checks the switch (its grantor must be THIS business's owner).
+            for (cid,) in session.execute(text(
+                    "SELECT id FROM outreach_campaigns WHERE business_id = :b AND status IN ('ready', 'running')"),
+                    {"b": str(bid)}):
+                grants.setdefault(str(cid), {})
+            session.rollback()
         if not grants:
             continue
         row = session.execute(text("SELECT * FROM businesses WHERE id = :b"), {"b": str(bid)}).mappings().first()

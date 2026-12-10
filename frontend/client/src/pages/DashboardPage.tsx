@@ -8,6 +8,7 @@ import type { Proposal } from '@/components/ApprovalCard';
 import { apiRequest } from '@/lib/queryClient';
 import TasksPanel from '@/components/TasksPanel';
 import ApprovalCard from '@/components/ApprovalCard';
+import OutreachToday from '@/components/OutreachToday';
 import OutreachReplyCard from '@/components/OutreachReplyCard';
 import ReplyCeilingBanner from '@/components/ReplyCeilingBanner';
 import ReplyCard, { type ChaseReply } from '@/components/ReplyCard';
@@ -123,6 +124,7 @@ function DashboardContent() {
           <span>{assistantName} drafts. You approve. She acts once, signed as your AI assistant.</span>
         </div>
         {outreachOn && (d.outreachPending.isError || d.outreachHandedOver.isError) && <Alert severity="info">Outreach replies unavailable. Outreach history access is required.</Alert>}
+        {outreachOn && <OutreachToday businessId={businessId} />}
         {outreachOn && <ReplyCeilingBanner businessId={businessId} />}
         {outreachReplies.map(r => <OutreachReplyCard key={`${businessId}:${r.id}`} businessId={businessId} reply={r} />)}
         {outreachOn && Object.keys(d.outreach.data?.erasure_escalations || {}).length > 0 && (
@@ -149,13 +151,24 @@ function DashboardContent() {
             book something or add a task, and it will appear here for a tap.
           </div>
         ) : (
-          <div className="home-cards">
-            {cards.map(card => (
-              // Keyed by version: a draft edited elsewhere is shown afresh.
-              <ApprovalCard key={`${businessId}:${card.id}:${card.version}`} proposal={card}
-                onChanged={cardChanged} />
-            ))}
-          </div>
+          <>
+            {/* OUT-29 B1: outreach emails together, each a one-line summary. */}
+            {cards.some(c => c.action_type === 'send_outreach') && <>
+              <h3 className="home-subhead">Outreach emails ready for you</h3>
+              <div className="home-cards" style={{ marginBottom: 16 }}>
+                {cards.filter(c => c.action_type === 'send_outreach').map(card => (
+                  <ApprovalCard key={`${businessId}:${card.id}:${card.version}`} proposal={card} onChanged={cardChanged} />
+                ))}
+              </div>
+            </>}
+            <div className="home-cards">
+              {cards.filter(c => c.action_type !== 'send_outreach').map(card => (
+                // Keyed by version: a draft edited elsewhere is shown afresh.
+                <ApprovalCard key={`${businessId}:${card.id}:${card.version}`} proposal={card}
+                  onChanged={cardChanged} />
+              ))}
+            </div>
+          </>
         )}
       </section>
 
@@ -166,7 +179,15 @@ function DashboardContent() {
             <button type="button" className="home-link" onClick={() => navigate('/app/settings/aria')}>Rules</button>
           </div>
           <ul className="home-tasks">
-            {d.summary.data!.automated!.map((a, i) => (
+            {/* OUT-29 B2: automatic outreach is one line (the details are in Outreach today). */}
+            {(() => {
+              const auto = d.summary.data!.automated!.filter(a => a.kind === 'outreach_autopilot');
+              return auto.length > 0 && <li key="outreach">
+                <span className="home-task-title">Sent {auto.length} outreach email{auto.length === 1 ? '' : 's'} automatically</span>
+                <button type="button" className="home-link" onClick={() => navigate('/app/outreach')}>See them</button>
+              </li>;
+            })()}
+            {d.summary.data!.automated!.filter(a => a.kind !== 'outreach_autopilot').map((a, i) => (
               <li key={i}>
                 <span className="home-task-title">
                   {a.kind === 'outreach_autopilot'

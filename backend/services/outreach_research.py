@@ -1362,37 +1362,101 @@ def _run(session, business, compliance_id, holder: dict, *, search: Optional[Cal
     return out
 
 
-def _prepare_cards(session, business, prospect_ids: list) -> list:
+def _today_room(session, business, moment: datetime) -> tuple:
+    """OUT-29 A4: how many more cold emails may go TODAY, per campaign inbox,
+    per brand and per campaign, after what was sent or is held today and the
+    send cards already waiting. An inbox that can't send today (paused, today's
+    check not passed, a weekend) has no room. The same limits as the send path
+    (metering.reserve_outreach_usage), so no card is raised that can't send."""
+    from services import metering, outreach_boost, outreach_warmup
+    from services.outreach_boost import follow
+    bid = str(business.id)
+    local = moment.astimezone(LONDON)
+    day = local.date().isoformat()
+    settings = send.rows(session, "outreach_settings", bid)
+    cold = ("FROM outreach_usage_events u JOIN outreach_messages m ON m.business_id = u.business_id "
+            "AND m.id = u.message_id JOIN outreach_campaigns c ON c.business_id = m.business_id AND c.id = m.campaign_id "
+            "WHERE u.business_id = :b AND u.local_send_date = :d AND u.state IN ('reserved', 'committed', 'unknown') "
+            "AND (m.kind IS NULL OR m.kind <> 'bespoke') ")
+    used = {"box": {}, "brand": {}, "campaign": {}}
+    for box, brand, campaign in session.execute(text("SELECT u.mailbox_id, c.brand_id, c.id " + cold), {"b": bid, "d": day}):
+        for kind, key in (("box", box), ("brand", brand), ("campaign", campaign)):
+            used[kind][str(key)] = used[kind].get(str(key), 0) + 1
+    campaigns = {str(c["id"]): c for c in send.rows(session, "outreach_campaigns", bid)}
+    for (raw,) in session.execute(text(
+            "SELECT payload FROM aria_actions WHERE business_id = :bid AND action_type = 'send_outreach' " + send._OPEN),
+            {"bid": bid, "at": send.now()}):
+        c = campaigns.get(str((send.loads(raw) or {}).get("campaign_id")))
+        if c is not None:
+            for kind, key in (("box", c["mailbox_id"]), ("brand", c["brand_id"]), ("campaign", c["id"])):
+                used[kind][str(key)] = used[kind].get(str(key), 0) + 1
+    room = {"box": {}, "brand": {}, "campaign": {}}
+    for box in send.rows(session, "outreach_mailboxes", bid):
+        health = send.loads(box["health_evidence"]) or {}
+        checked = _parse(box["health_checked_at"])
+        today = checked is not None and checked <= moment and checked.astimezone(LONDON).date() == local.date()
+        stage = outreach_warmup.stage_of(dict(box))
+        lvl = outreach_boost.level(session, bid, box["mailbox_id"]) if stage == 20 else 20
+        cap = metering.mailbox_daily_cap(box, health, boost=lvl) if today and local.weekday() < 5 else 0
+        room["box"][str(box["mailbox_id"])] = cap - used["box"].get(str(box["mailbox_id"]), 0)
+    business_cap = int(settings[0]["business_daily_cap"]) if settings else 20
+    for c in campaigns.values():
+        brand = str(c["brand_id"])
+        if brand not in room["brand"]:
+            limit = follow(min(20, business_cap), outreach_boost.brand_level(session, bid, brand))
+            room["brand"][brand] = limit - used["brand"].get(brand, 0)
+        lvl = outreach_boost.level(session, bid, c["mailbox_id"])
+        room["campaign"][str(c["id"])] = follow(c["daily_cap"], lvl) - used["campaign"].get(str(c["id"]), 0)
+    session.rollback()
+    return room, campaigns
+
+
+def _prepare_cards(session, business, prospect_ids: list, moment: Optional[datetime] = None) -> list:
     """Decision E: each newly enrolled contact's first email waits on the home
-    page for the owner (or OUT-11's permission). Never sent here."""
+    page for the owner (or OUT-11's permission). Never sent here.
+    OUT-29 A4: only as many cards as today has room for (inbox, brand,
+    campaign), the longest-waiting email first; the rest wait, unchanged, for
+    a later day. With automatic sending on, no cards at all."""
     from services import aria_actions, outreach_autopilot
+    moment = moment or now()
     bid, cards = str(business.id), []
-    for pid in prospect_ids:
-        rows = send.rows(session, "outreach_enrolments", bid, "AND prospect_id = :p AND state = 'active'", {"p": pid})
+    open_for = send.open_card_enrolments(session, bid)
+    session.rollback()
+    due = []
+    for pid in dict.fromkeys(str(p) for p in prospect_ids):
+        for e in send.rows(session, "outreach_enrolments", bid, "AND prospect_id = :p AND state = 'active'", {"p": pid}):
+            if str(e["id"]) not in open_for:
+                due.append(e)
+    session.rollback()
+    due.sort(key=lambda e: (_parse(e["next_due_at"]) or moment, str(e["id"])))
+    room, campaigns = _today_room(session, business, moment)
+    for e in due:
+        c = campaigns.get(str(e["campaign_id"]))
+        if c is None:
+            continue
+        keys = (("box", str(c["mailbox_id"])), ("brand", str(c["brand_id"])), ("campaign", str(c["id"])))
+        if any(room[kind].get(key, 0) <= 0 for kind, key in keys):
+            continue
+        # OUT-11 / OUT-29: a campaign Aria may send by herself gets no card —
+        # a waiting card would block her (she never sends over one).
+        held, _ = outreach_autopilot.valid_grant(session, business, str(e["campaign_id"]))
         session.rollback()
-        for e in rows:
-            if send.open_card(session, bid, e["id"]) is not None:   # OUT-24: indexed, by its enrolment
-                session.rollback()
-                continue
-            session.rollback()
-            # OUT-11: a campaign Aria may send by herself gets no card — a
-            # waiting card would block her (she never sends over one).
-            held, _ = outreach_autopilot.valid_grant(session, business, str(e["campaign_id"]))
-            session.rollback()
-            if held:
-                continue
-            step = next((s for s in send.rows(session, "outreach_sequence_steps", bid,
-                                              "AND campaign_id = :c AND sequence_version = :v",
-                                              {"c": str(e["campaign_id"]), "v": e["sequence_version"]})
-                         if int(s["ordinal"]) == int(e["next_step"])), None)
-            session.rollback()
-            if step is None:
-                continue
-            made = aria_actions.propose(session, business, None, "send_outreach",
-                                        {"campaign_id": str(e["campaign_id"]), "enrolment_id": str(e["id"]),
-                                         "step_id": str(step["id"])})
-            if "proposal" in made:
-                cards.append(made["proposal"]["id"])
+        if held:
+            continue
+        step = next((s for s in send.rows(session, "outreach_sequence_steps", bid,
+                                          "AND campaign_id = :c AND sequence_version = :v",
+                                          {"c": str(e["campaign_id"]), "v": e["sequence_version"]})
+                     if int(s["ordinal"]) == int(e["next_step"])), None)
+        session.rollback()
+        if step is None:
+            continue
+        made = aria_actions.propose(session, business, None, "send_outreach",
+                                    {"campaign_id": str(e["campaign_id"]), "enrolment_id": str(e["id"]),
+                                     "step_id": str(step["id"])})
+        if "proposal" in made:
+            cards.append(made["proposal"]["id"])
+            for kind, key in keys:
+                room[kind][key] = room[kind].get(key, 0) - 1
     return cards
 
 
@@ -1406,7 +1470,7 @@ def prepare_due_cards(session, business, moment: Optional[datetime] = None) -> l
                                                     "AND state = 'active' AND takeover_at IS NULL")
            if _parse(e["next_due_at"]) and _parse(e["next_due_at"]) <= moment]
     session.rollback()
-    return _prepare_cards(session, business, list(dict.fromkeys(due)))
+    return _prepare_cards(session, business, list(dict.fromkeys(due)), moment)
 
 
 def summary(business, out: dict) -> str:

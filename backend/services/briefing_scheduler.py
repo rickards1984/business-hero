@@ -146,15 +146,20 @@ _last_outreach_autopilot = None
 _outreach_autopilot_task = None
 
 
+# OUT-29 A5: every scheduler loop (about a minute); the 90–120 second gap in
+# services.outreach_autopilot is what spaces the sends.
+OUTREACH_AUTOPILOT_EVERY = timedelta(seconds=55)
+
+
 async def _run_outreach_autopilot_if_due():
     """OUT-11: automatic outreach sends under the owner's standing permission.
-    Every 2 minutes, off the loop, never two at once; the 6-12 minute pace
+    Every loop (OUTREACH_AUTOPILOT_EVERY), off the loop, never two at once; the 90-120 second pace
     and every send rule live in services.outreach_autopilot."""
     global _last_outreach_autopilot, _outreach_autopilot_task
     if _outreach_autopilot_task is not None and not _outreach_autopilot_task.done():
         return
     current = datetime.now(timezone.utc)
-    if _last_outreach_autopilot and current - _last_outreach_autopilot < timedelta(minutes=2):
+    if _last_outreach_autopilot and current - _last_outreach_autopilot < OUTREACH_AUTOPILOT_EVERY:
         return
     _last_outreach_autopilot = current
 

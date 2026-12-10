@@ -785,7 +785,7 @@ function EmailsStep({ api, brand }: { api: Api; brand: BrandSetup }) {
             {!a.campaign ? (
               <Button variant="contained" sx={{ alignSelf: 'flex-start' }} disabled={api.busy || !brand.mailbox_id}
                 onClick={() => api.call('POST', 'campaign', { name: a.description.slice(0, 120), brand_id: brand.id,
-                  mailbox_id: brand.mailbox_id, compliance_id: a.id, daily_cap: 5 })}>
+                  mailbox_id: brand.mailbox_id, compliance_id: a.id })}>
                 Ask {assistantName} to draft the emails
               </Button>
             ) : a.campaign.other_inbox ? (

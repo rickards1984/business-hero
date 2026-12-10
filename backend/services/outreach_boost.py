@@ -257,7 +257,8 @@ def _evaluate(session, bid: str, mailbox_id, moment: datetime) -> dict:
         # passing check, as the send path (Codex review 2).
         effective = metering.mailbox_daily_cap(box, boost=lvl) if _passing_today(box, moment) else 0
         reviewed = _parse(box.get("health_reviewed_at"))
-        if box.get("warmup_stage") != BASE or not box.get("health_reviewed_by") or reviewed is None:
+        # OUT-29 A1: an inbox reaches 20 by itself (health_reviewed_by stays NULL).
+        if box.get("warmup_stage") != BASE or reviewed is None:
             unmet.append("The inbox is still warming up: it must reach 20 a day first")
         elif first:
             began = max(t for t in (reviewed, _parse(entry.get("reset_at"))) if t is not None)

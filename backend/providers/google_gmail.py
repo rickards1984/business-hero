@@ -218,6 +218,23 @@ class GoogleGmailProvider(BaseEmailProvider):
         # TODO: Implement Gmail message fetch
         return None
 
+    def fetch_body(self, account: Any, provider_message_id: str) -> Dict[str, Optional[str]]:
+        """OUT-29 A7: one message's own words. Sync stores metadata only, so an
+        outreach reply's body is fetched on its own (format=full): the
+        text/plain part, else the HTML turned into text; attachments ignored.
+        Raises on any failure: the caller never guesses a body."""
+        access_token = get_valid_access_token(account)
+        url = f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{provider_message_id}"
+        with httpx.Client(timeout=20) as client:
+            response = client.get(url, headers={"Authorization": f"Bearer {access_token}"},
+                                  params={"format": "full"})
+        if response.status_code != 200:
+            raise RuntimeError(f"Gmail message fetch failed: {response.status_code}")
+        payload = (response.json() or {}).get("payload") or {}
+        plain, html = _gmail_parts(payload)
+        text = plain if plain.strip() else _html_to_text(html)
+        return {"body_text": text, "body_html": html or None}
+
 
 def _fetch_message_metadata(
     client: httpx.Client,
@@ -358,3 +375,42 @@ def _parse_received_at(date_header: Optional[str], internal_date: Optional[str])
         except (TypeError, ValueError):
             return None
     return None
+
+
+def _gmail_decode(data: str) -> str:
+    try:
+        return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", errors="replace")
+    except (ValueError, TypeError):
+        return ""
+
+
+def _gmail_parts(part: dict) -> Tuple[str, str]:
+    """(plain text, html) of a Gmail payload, depth first; parts that are
+    attachments (a filename or an attachment id) are skipped."""
+    mime = (part.get("mimeType") or "").lower()
+    body = part.get("body") or {}
+    if part.get("filename") or body.get("attachmentId"):
+        return "", ""
+    if mime == "text/plain" and body.get("data"):
+        return _gmail_decode(body["data"]).replace("\r\n", "\n").strip(), ""
+    if mime == "text/html" and body.get("data"):
+        return "", _gmail_decode(body["data"])
+    plain, html = "", ""
+    for child in part.get("parts") or []:
+        p, h = _gmail_parts(child)
+        plain = plain or p
+        html = html or h
+    return plain, html
+
+
+def _html_to_text(html: str) -> str:
+    import html as _html
+    import re as _re
+    if not html:
+        return ""
+    text = _re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", html)
+    text = _re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>", "\n", text)
+    text = _re.sub(r"<[^>]+>", " ", text)
+    text = _html.unescape(text)
+    text = _re.sub(r"[ \t]+", " ", text)
+    return "\n".join(line.strip() for line in text.splitlines() if line.strip())

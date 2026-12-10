@@ -98,7 +98,7 @@ class Campaign(Body):
     brand_id: UUID
     mailbox_id: UUID
     compliance_id: UUID
-    daily_cap: int = Field(default=5, ge=1, le=20, strict=True)
+    daily_cap: int = Field(default=20, ge=1, le=20, strict=True)   # OUT-29 A2
 
 
 class Replace(Body):
@@ -415,6 +415,55 @@ def autopilot_grant(campaign_id: UUID, body: Grant, context=Depends(get_user_bus
 def autopilot_revoke(campaign_id: UUID, context=Depends(get_user_business_context),
                      session: Session = Depends(get_session)):
     return _run(autopilot.revoke, session, context, str(campaign_id))
+
+
+# ------------------------------------------------ OUT-29: one switch, warm-up, today ---
+
+@router.get("/autosend")
+def autosend_status(context=Depends(get_user_business_context), session: Session = Depends(get_session)):
+    """OUT-29 A3: the business-wide automatic-sending switch, and whether Aria
+    should ask the owner about it now."""
+    business = auth._load_business(session, context["business_id"])
+    auth.assert_feature_access(business, "outreach")
+    return autopilot.status_business(session, business)
+
+
+@router.post("/autosend")
+@limiter.limit("10/minute")
+def autosend_on(request: Request, context=Depends(get_user_business_context), session: Session = Depends(get_session)):
+    return _run(autopilot.grant_business, session, context)
+
+
+@router.delete("/autosend")
+def autosend_off(context=Depends(get_user_business_context), session: Session = Depends(get_session)):
+    return _run(autopilot.revoke_business, session, context)
+
+
+@router.post("/autosend/not-now")
+def autosend_not_now(context=Depends(get_user_business_context), session: Session = Depends(get_session)):
+    return _run(autopilot.dismiss_offer, session, context)
+
+
+@router.get("/inboxes/{mailbox_id}/warmup")
+def warmup_status(mailbox_id: UUID, context=Depends(get_user_business_context), session: Session = Depends(get_session)):
+    """OUT-29 A1: the inbox's limit today, what sets it, and its next step."""
+    from services import outreach_warmup
+    business = auth._load_business(session, context["business_id"])
+    auth.assert_feature_access(business, "outreach")
+    try:
+        return outreach_warmup.status(session, str(business.id), str(mailbox_id), setup.now())
+    except ActionRefused as exc:
+        session.rollback()
+        raise HTTPException(exc.status_code, exc.detail) from None
+
+
+@router.get("/today")
+def outreach_today(context=Depends(get_user_business_context), session: Session = Depends(get_session)):
+    """OUT-29 B2: the day's summary for the home page."""
+    from services import outreach_dashboard
+    business = auth._load_business(session, context["business_id"])
+    auth.assert_feature_access(business, "outreach")
+    return outreach_dashboard.today(session, business)
 
 
 @public_router.get("/p/outreach-privacy/{brand_id}", response_class=HTMLResponse)
