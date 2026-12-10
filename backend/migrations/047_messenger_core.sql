@@ -60,7 +60,7 @@ BEGIN
                       AND k.conkey = ARRAY[(SELECT a.attnum FROM pg_attribute a
                                              WHERE a.attrelid = k.conrelid AND a.attname = 'id')]) THEN
       RAISE EXCEPTION '047 PRE: % has no primary key on id; nothing changed', tbl
-        USING HINT = 'Staging: run audits/047-run/staging-add-missing-keys.sql, then this step again. '
+        USING HINT = 'Staging: run audits/047-run/staging-fix-keys.sql, then this step again. '
                      'Production: stop and send this to Claude.';
     END IF;
   END LOOP;

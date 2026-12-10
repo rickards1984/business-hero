@@ -189,7 +189,7 @@ Run **`audits/047-run/3-apply.sql`** once. It already contains `BEGIN`, the time
 
 **STOP IF:** any error. For example:
 - `047 PRE: drift on …` means the check found a difference;
-- `047 PRE: assistant_conversations has no primary key on id` (or `businesses`): **on staging**, run **`staging-fix-keys.sql`** (its result must show `ok` for every table), then this step again. **On production**, stop and send it to me;
+- `047 PRE: assistant_conversations has no primary key on id` (or `businesses`): **on staging**, run **`staging-fix-keys.sql`** (its result must show `ok` for every table), then **STEP 0b again** and send me its result: that is the new before-snapshot (B) the R1 rehearsal must return to, because the repaired key stays. Then this step again. **On production**, stop and send it to me;
 - `canceling statement due to lock timeout`.
 
 It's one transaction, so nothing will have changed. Send me the whole error, including its DETAIL line.
