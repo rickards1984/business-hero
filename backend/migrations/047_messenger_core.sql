@@ -52,6 +52,19 @@ BEGIN
     IN ACCESS EXCLUSIVE MODE;
 
   -- ------------------------------------------------------------------------------------- PRE check ---
+  -- 047's new foreign keys point at these tables' ids, so each needs its primary key on id. Production has
+  -- them (028 baseline); staging once lacked such constraints (AGENTS.md §3.9).
+  FOREACH tbl IN ARRAY ARRAY['businesses', 'assistant_conversations'] LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint k
+                    WHERE k.conrelid = ('public.' || tbl)::regclass AND k.contype = 'p'
+                      AND k.conkey = ARRAY[(SELECT a.attnum FROM pg_attribute a
+                                             WHERE a.attrelid = k.conrelid AND a.attname = 'id')]) THEN
+      RAISE EXCEPTION '047 PRE: % has no primary key on id; nothing changed', tbl
+        USING HINT = 'Staging: run audits/047-run/staging-add-missing-keys.sql, then this step again. '
+                     'Production: stop and send this to Claude.';
+    END IF;
+  END LOOP;
+
   FOR r IN
     WITH spec(t, cols) AS (VALUES
       ('assistant_conversations', ARRAY['title', 'pinned', 'archived_at', 'last_message_at', 'kind', 'origin', 'summary',

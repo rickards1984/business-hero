@@ -33,7 +33,24 @@
 1. **Staging (`gzcrsrqmygublveuzqyg`):** STEP 0, STEP 0b, STEP 1, STEP 2, STEP 3 (re-run), then the **R1 rehearsal**, then STEP 1 and STEP 2 again, then the **R2 rehearsal**.
 2. **Production (`business-hero`, `oxblcmwhuwtobdhsfgyi`):** STEP 0, STEP 0b, STEP 1, STEP 2 **only**.
 
-**Run each step ONE AT A TIME** in the Supabase SQL editor. **Copy each step's result and paste it to me**, and I'll check it against the EXPECT. If anything matches STOP IF, stop and send me the output.
+**Every step is one ready-made file in `audits/047-run/`. Nothing to type.** For each step:
+1. Open the file on GitHub (branch `ticket/MSG-1a-migration-047`).
+2. Click **Copy raw file** (the copy icon at the top right of the file).
+3. In Supabase, open an **empty** SQL editor, check the project name, paste, and press **Run** once.
+4. Paste the result to me. I'll check it against the EXPECT. If anything matches STOP IF, stop and send me the output.
+
+| Step | File |
+|---|---|
+| STEP 0 | `1-check-ready.sql` |
+| STEP 0b | `2-snapshot-before.sql` |
+| STEP 1 | `3-apply.sql` |
+| STEP 2 | `4-verify.sql` |
+| Staging key fix (only if STEP 1 says a table has no primary key) | `staging-fix-keys.sql` |
+| R1 rehearsal | `staging-undo-R1.sql` |
+| R2 rehearsal | `staging-R2-1-one-transaction.sql`, then `staging-R2-2-rehearsal.sql` |
+| R2 on production (only if I ask) | `production-R2-only-if-Claude-asks.sql` |
+
+The query blocks below are the same queries, for reference; the files are built from them and from the migration files (`scripts/build_047_run.py`), and a test fails if they ever differ.
 
 ---
 
@@ -166,20 +183,13 @@ On staging, the R1 rehearsal must give back exactly B and A.
 
 ## STEP 1 — Apply (one transaction)
 
-1. Type these three lines into an empty SQL editor:
-   ```sql
-   BEGIN;
-   SET LOCAL lock_timeout = '5s';
-   SET LOCAL statement_timeout = '120s';
-   ```
-2. Open **`backend/migrations/047_messenger_core.sql`**. Select all of it (about 290 lines), copy it, and paste it **under** those lines.
-3. On a new line at the very end, type `COMMIT;`
-4. Run it **once**.
+Run **`audits/047-run/3-apply.sql`** once. It already contains `BEGIN`, the time limits, the whole migration and `COMMIT`.
 
 **EXPECT:** *Success. No rows returned.*
 
 **STOP IF:** any error. For example:
 - `047 PRE: drift on …` means the check found a difference;
+- `047 PRE: assistant_conversations has no primary key on id` (or `businesses`): **on staging**, run **`staging-fix-keys.sql`** (its result must show `ok` for every table), then this step again. **On production**, stop and send it to me;
 - `canceling statement due to lock timeout`.
 
 It's one transaction, so nothing will have changed. Send me the whole error, including its DETAIL line.
@@ -282,10 +292,8 @@ Repeat STEP 1 exactly, then STEP 0.
 
 ## R1 rehearsal (staging only): the full undo
 
-1. Type the same three lines as STEP 1 (`BEGIN;`, `SET LOCAL lock_timeout = '5s';`, `SET LOCAL statement_timeout = '120s';`) into an empty editor.
-2. Paste **all of `backend/migrations/047_messenger_core_rollback_r1.sql`** under them.
-3. Type `COMMIT;` at the end, and run it.
-4. Run **STEP 0b** again.
+1. Run **`audits/047-run/staging-undo-R1.sql`** once (it carries its own `BEGIN` and `COMMIT`).
+2. Run **STEP 0b** again.
 
 **EXPECT:**
 - *Success*;
@@ -307,13 +315,13 @@ Repeat STEP 1 exactly, then STEP 0.
 
 R2 is the rollback used **once messenger data exists**. It turns the messenger off and expires every proposed private card. It deletes nothing, re-exposes nothing, and keeps every revoked privilege.
 
-1. **Check first that the editor runs a paste as one transaction.** Run this:
+1. **Check first that the editor runs a paste as one transaction.** Run **`audits/047-run/staging-R2-1-one-transaction.sql`** (the same as):
    ```sql
    SELECT set_config('bh047.tx', txid_current()::text, true);
    SELECT current_setting('bh047.tx', true) = txid_current()::text AS one_transaction;
    ```
    **EXPECT:** `one_transaction` = **true**. **STOP IF** false. Tell me, and don't run step 2.
-2. Open **`audits/047-staging-r2-rehearsal.sql`**, paste **all** of it (no BEGIN or COMMIT), and run it once.
+2. Run **`audits/047-run/staging-R2-2-rehearsal.sql`** once (a copy of `audits/047-staging-r2-rehearsal.sql`).
 
 The script adds a test business on staging, with three test users, private cards in every state, a turn, a task and a deleted-conversation tombstone. It turns the messenger on for that business, runs R2 **exactly as in the file**, and then checks what each person can see through the database's own rules:
 - the owner;
@@ -338,10 +346,8 @@ That's a change to the ticket's 1a completion evidence. The API check, as anothe
 
 Use R2 only if messenger data exists and the messenger must be switched off. It deletes nothing and re-exposes nothing.
 
-1. Type the same three lines as STEP 1 into an empty editor.
-2. Paste **all of `backend/migrations/047_messenger_core_rollback_r2.sql`** under them.
-3. Type `COMMIT;` at the end, and run it once.
-4. Run STEP 2.
+1. Run **`audits/047-run/production-R2-only-if-Claude-asks.sql`** once (it carries its own `BEGIN` and `COMMIT`).
+2. Run STEP 2.
 
 **EXPECT:**
 - *Success*;

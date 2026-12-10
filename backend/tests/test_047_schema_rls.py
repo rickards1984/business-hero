@@ -1366,3 +1366,57 @@ def test_pre_check_refuses_baselines_r1_could_not_restore(db, world, baseline, t
         with pytest.raises(psycopg2.errors.RaiseException) as exc:
             run_file(db, FORWARD)
         assert f"047 PRE: drift on {table}" in str(exc.value)
+
+
+# ---------------------------------------------- staging's missing keys (Mike's staging run, 10 Dec 2026) ---
+
+STAGING_KEYS = MIGRATIONS / "047_staging_add_missing_keys.sql"
+
+
+@pytest.mark.parametrize("table", ["assistant_conversations", "businesses"])
+def test_pre_check_names_a_missing_primary_key_and_changes_nothing(db, table):
+    """Staging's assistant_conversations had no primary key, so 047 failed half way into its DO block with a
+    raw 'no unique constraint matching given keys'. The PRE check now refuses first, by name."""
+    clear_messenger_rows(db)
+    run_file(db, R1)
+    pre = snapshot(db)
+    with savepoint(db):
+        db.execute(sql.SQL("ALTER TABLE public.{} DROP CONSTRAINT {} CASCADE").format(
+            sql.Identifier(table), sql.Identifier(table + "_pkey")))
+        with pytest.raises(psycopg2.errors.RaiseException) as exc:
+            run_file(db, FORWARD)
+        assert f"047 PRE: {table} has no primary key on id" in str(exc.value)
+    assert snapshot(db) == pre
+
+
+def test_the_staging_key_fix_restores_the_key_and_047_then_applies(db):
+    clear_messenger_rows(db)
+    run_file(db, R1)
+    db.execute("ALTER TABLE public.assistant_conversations DROP CONSTRAINT assistant_conversations_pkey CASCADE")
+    run_file(db, STAGING_KEYS)
+    db.execute("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'assistant_conversations_pkey'")
+    assert db.fetchone()[0] == "PRIMARY KEY (id)"
+    run_file(db, FORWARD)
+    assert set(step0(db).values()) == {"already applied"}
+
+
+def test_the_staging_key_fix_does_nothing_where_the_keys_exist(db):
+    def keys():
+        db.execute("SELECT conrelid::regclass::text, conname FROM pg_constraint WHERE contype = 'p' "
+                   "AND conrelid::regclass::text IN ('businesses', 'assistant_conversations', "
+                   "'assistant_messages', 'aria_actions', 'tasks') ORDER BY 1")
+        return db.fetchall()
+    before = keys()
+    run_file(db, STAGING_KEYS)
+    assert keys() == before and len(before) == 5
+
+
+def test_the_staging_key_fix_refuses_repeated_ids(db, world):
+    clear_messenger_rows(db)
+    run_file(db, R1)
+    db.execute("ALTER TABLE public.assistant_conversations DROP CONSTRAINT assistant_conversations_pkey CASCADE")
+    db.execute("INSERT INTO assistant_conversations SELECT * FROM assistant_conversations LIMIT 1")
+    with savepoint(db):
+        with pytest.raises(psycopg2.errors.RaiseException) as exc:
+            run_file(db, STAGING_KEYS)
+        assert "repeated ids" in str(exc.value)
