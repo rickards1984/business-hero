@@ -272,20 +272,42 @@ def test_a_switch_turned_on_again_by_another_owner_is_theirs(h):
     assert later["sent"] is None and len(h.p.sends) == 1
 
 
-def test_a_forged_switch_in_another_business_sends_nothing(h):
-    """Business B's settings naming A's owner as the grantor: void, because
-    the grantor must be B's own active owner."""
-    from types import SimpleNamespace
-    insert(h.s, "businesses", id=B, plan_tier="business", feature_flags="{}", subscription_status="active",
-           is_active=True)
-    insert(h.s, "business_settings", business_id=B, settings=json.dumps(
-        {"outreach_autosend": {"on": True, "granted_by": OWNER, "granted_at": STAMP}}))
-    h.s.commit()
-    foreign = SimpleNamespace(id=B, name="Other", timezone="Europe/London", plan_tier="business", feature_flags={},
-                              subscription_status="active", is_active=True, trial_ends_at=None)
-    assert autopilot.valid_grant(h.s, foreign, uid("foreign-campaign"))[0] is None
+@pytest.mark.parametrize("grantor", ["b_owner", "a_owner"])
+def test_only_a_businesss_own_owner_can_switch_it_on_for_it(h, grantor):
+    """Codex review 3, finding 1: business B is fully sendable. With a switch
+    granted by B's own owner, the scheduler sends B's email (the control);
+    with one naming A's owner, nothing of B's goes. Permission decides."""
+    from out29_second_business import B_ADDRESS, B_OWNER, seed_b
+    b = seed_b(h, switch_by=B_OWNER if grantor == "b_owner" else OWNER)
+    held = autopilot.valid_grant(h.s, b.business, b.campaign)[0]
     autopilot.run_due(h.s, moment=NOW)
-    assert h.p.sends == []
+    sent_to_b = [m for account, m in h.p.sends if B_ADDRESS in json.dumps(m)]
+    if grantor == "b_owner":
+        assert held is not None and len(sent_to_b) == 1
+    else:
+        assert held is None and sent_to_b == []
+
+
+def test_a_regrant_during_the_send_is_what_the_send_records(h, monkeypatch):
+    """Codex review 3, finding 3: switched off and on again by another owner
+    while the reply search runs: the send records the grant that held at the
+    claim (its owner and time), not the one read at the start."""
+    second = uid("second-owner")
+    insert(h.s, "business_members", business_id=A, user_id=second, role="owner", is_active=True)
+    h.s.commit()
+    on(h)
+
+    def regrant(other):
+        autopilot.revoke_business(other, h.b, OWNER)
+        autopilot.grant_business(other, h.b, second)
+    _meanwhile(h, monkeypatch, regrant)
+    out = autopilot.send_next(h.s, h.b, CAMPAIGN, moment=NOW, rng=lambda: 0.0)
+    assert out["sent"]
+    snapshot = json.loads(h.s.execute(text("SELECT authority_snapshot FROM outreach_messages WHERE action_id = :id"),
+                                      {"id": out["sent"]}).scalar())
+    current = doc(h)["outreach_autosend"]
+    assert snapshot["granted_by"] == second == current["granted_by"]
+    assert snapshot["granted_at"] == current["granted_at"]
 
 
 def test_a_switch_off_during_a_send_is_never_undone(h, monkeypatch):

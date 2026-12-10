@@ -22,6 +22,7 @@ from test_outreach_send import (  # noqa: F401 - fixtures are used by name
 from test_outreach_boost import history, mock_now, replies
 from test_outreach_setup import db  # noqa: F401 - the setup harness, for the real wizard path
 
+from test_outreach_send import FOREIGN
 from services import metering
 
 # Every send and refusal here goes through the REAL services.aria_actions path
@@ -137,24 +138,36 @@ def test_no_recent_sending_is_not_a_clean_record(h, recent):
 
 
 def test_another_businesss_inbox_is_never_stepped_or_read(h):
-    """Codex review 2, finding 1: the warm-up is scoped by business."""
-    from test_outreach_send import B, FOREIGN
-    add(h.s, "mailboxes", business_id=B, mailbox_id=FOREIGN, enabled=True, daily_cap=20, warmup_stage=10,
-        sending_days=12, health_status="pass", health_checked_at=STAMP, health_evidence=json.dumps(PASS))
+    """Codex reviews 2 and 3: B's inbox qualifies (12 sending days, 30 clean
+    cold emails in 14 days). Asked as A: a 404 and nothing of B's changes.
+    Asked as B: it steps up (the control)."""
+    from services import aria_actions
+    from out29_second_business import seed_b
+    b = seed_b(h)
+    h.s.execute(text("UPDATE outreach_mailboxes SET warmup_stage = 10, sending_days = 12, daily_cap = 20 "
+                     "WHERE business_id = :b"), {"b": b.business.id})
+    for i in range(30):
+        message = add(h.s, "messages", business_id=b.business.id, campaign_id=b.campaign, mailbox_id=FOREIGN,
+                      prospect_id=b.prospect, direction="outbound", state="accepted", kind="initial")
+        when = (NOW - timedelta(days=1 + i % 13)).astimezone(metering.LONDON).date().isoformat()
+        add(h.s, "usage_events", business_id=b.business.id, operation_key=f"b:{i}", kind="outreach_emails_sent",
+            quantity=1, state="committed", mailbox_id=FOREIGN, local_send_date=when, message_id=message,
+            period_start=STAMP, period_end=STAMP)
     h.s.commit()
-    try:
-        out = warmup().step(h.s, A, FOREIGN, NOW)
-        h.s.commit()
-    except ImportError:
-        raise
-    except Exception:
+    before = h.s.execute(text("SELECT settings FROM business_settings WHERE business_id = :b"), {"b": b.business.id}).scalar()
+    h.s.rollback()
+    for call in (lambda: warmup().step(h.s, A, FOREIGN, NOW), lambda: warmup().status(h.s, A, FOREIGN, NOW)):
+        with pytest.raises(aria_actions.ActionRefused) as exc:
+            call()
         h.s.rollback()
-        out = {"stepped": False}
-    assert out["stepped"] is False
-    stage = h.s.execute(text("SELECT warmup_stage FROM outreach_mailboxes WHERE business_id = :b"), {"b": B}).scalar()
-    assert stage == 10
-    with pytest.raises(Exception):
-        warmup().status(h.s, A, FOREIGN, NOW)
+        assert exc.value.status_code == 404
+    stage = h.s.execute(text("SELECT warmup_stage FROM outreach_mailboxes WHERE business_id = :b"), {"b": b.business.id}).scalar()
+    after = h.s.execute(text("SELECT settings FROM business_settings WHERE business_id = :b"), {"b": b.business.id}).scalar()
+    h.s.rollback()
+    assert stage == 10 and after == before
+    out = warmup().step(h.s, b.business.id, FOREIGN, NOW)
+    h.s.commit()
+    assert out["stepped"] is True
 
 
 def test_nine_sending_days_is_not_enough(h):
