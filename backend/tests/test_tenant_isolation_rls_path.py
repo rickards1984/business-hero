@@ -363,6 +363,11 @@ DROPPED_SINCE_JULY = {
     ("businesses", "Platform admins can view all businesses"):  "030a",
     ("businesses", "Platform admins full access to businesses"): "030a",
     ("stripe_events", "stripe_events_member_access"):           "030a",
+    # 047 (MSG-1a): the read-write member policies on the assistant tables
+    # become read-only owner policies, and every anon/authenticated grant on
+    # both tables is revoked (docs/MSG-1-TICKET.md §2, "Closing an existing gap").
+    ("assistant_conversations", "assistant_conversations_member_access"): "047",
+    ("assistant_messages", "assistant_messages_member_access"):           "047",
 }
 
 
@@ -416,6 +421,7 @@ def test_every_policy_matches_its_reviewed_definition(db):
     # 88 with 036's chase_replies_member_read.
     # 94 with 037's six outreach member reads.
     # 95 with 038's outreach_knowledge_member_read (OUT-7 draft, replayed locally).
+    # 95 still with 047: two *_member_access dropped, two *_owner_read added.
     assert len(live) == len(approved) == 95
 
 
@@ -471,7 +477,12 @@ def test_every_policy_on_a_tenant_table_references_the_membership(db):
     # `users_view_own` also shows an invitee their pending row by email —
     # by design, and the disclosure is one business_id and a role.
     self_scoped = {("business_members", "users_view_own"),
-                   ("business_members", "users_link_self")}
+                   ("business_members", "users_link_self"),
+                   # 047: a conversation is its user's alone. Read-only, and
+                   # defence in depth only: no client role holds any grant on
+                   # either table, so the API is the only path.
+                   ("assistant_conversations", "assistant_conversations_owner_read"),
+                   ("assistant_messages", "assistant_messages_owner_read")}
     with conn.cursor() as cur:
         cur.execute("""
             SELECT c.relname, p.polname,

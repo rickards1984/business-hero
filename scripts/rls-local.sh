@@ -192,7 +192,21 @@ print(f"replay: {sum(seen.values())} error lines, every one expected, every coun
 sys.exit(1 if bad else 0)
 PY
   then unexpected=1; fi
-  [ $unexpected = 0 ] && prune_ghost_policies && apply_runbook_cleanups
+  [ $unexpected = 0 ] && prune_ghost_policies && apply_runbook_cleanups && apply_047
+}
+
+# MSG-1a: 047 is applied AFTER pruning, once the pre-047 catalog of the tables it touches has been saved
+# (harness.pre047), so the tests can prove R1 restores exactly that state. Stops on any error; absent until
+# 047 exists, and then its tests are red by design.
+apply_047() {
+  local f=backend/migrations/047_messenger_core.sql
+  [ -f "$f" ] || { echo "047: not written yet (its tests are red by design)"; return 0; }
+  { echo "CREATE SCHEMA IF NOT EXISTS harness; DROP TABLE IF EXISTS harness.pre047;"
+    echo "CREATE TABLE harness.pre047 AS"; cat backend/tests/sql/snapshot_047.sql; echo ";"
+    echo "REVOKE ALL ON SCHEMA harness FROM anon, authenticated;"; } \
+    | docker exec -i "$CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -q || return 1
+  docker exec -i "$CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -q < "$f" || return 1
+  echo "047: applied after pruning; pre-047 snapshot saved to harness.pre047"
 }
 
 # The migration files leave their rollback snapshots in place; the runbooks
@@ -244,9 +258,10 @@ for path in ["supabase/migrations/029_secure_rls_gaps.sql",
              "backend/migrations/036_chase_replies.sql",
              "backend/migrations/037_outreach_core.sql",
              "backend/migrations/038_outreach_replies.sql",
-             "backend/migrations/039_platform_meters.sql"]:
+             "backend/migrations/039_platform_meters.sql",
+             "backend/migrations/047_messenger_core.sql"]:
     if not Path(path).exists() and path.endswith(("036_chase_replies.sql", "037_outreach_core.sql", "038_outreach_replies.sql",
-                                                  "039_platform_meters.sql")):
+                                                  "039_platform_meters.sql", "047_messenger_core.sql")):
         continue
     txt = "\n".join(l for l in open(path) if not l.lstrip().startswith("--"))
     for m in pat.finditer(txt):
