@@ -1,0 +1,25 @@
+# OUT-29 tests — Codex review 2 (verbatim)
+
+Commit 5ff6ab0. Codex CLI, read-only sandbox, 10 Dec 2026.
+
+---
+
+**CHANGES REQUESTED.** The packet is substantially stronger, but several review-1 safety gaps remain.
+
+1. **P1 — Tenant isolation is still only partly exercised.** [test_out29_reply_body.py:150](/Users/michaelrickards/dev/bh2-OUT-29/backend/tests/test_out29_reply_body.py:150), [test_out29_autosend.py:164](/Users/michaelrickards/dev/bh2-OUT-29/backend/tests/test_out29_autosend.py:164), [test_out29_warmup.py:110](/Users/michaelrickards/dev/bh2-OUT-29/backend/tests/test_out29_warmup.py:110). The foreign inbound row uses A’s `BOX`, rather than B’s account. The scheduler test inherits a half-formed foreign campaign: B has no business row, prospect or registered outreach mailbox. There is still no foreign-ID test for `original()` or the new warm-up service. Consequently, an unscoped backfill could disclose or mutate B’s reply, or a warm-up lookup could promote B’s mailbox, without these tests detecting it. Seed two complete businesses with distinct accounts, and exercise foreign reply/mailbox IDs directly. **Review-1 #2 remains partial.**
+
+2. **P1 — The business-grant tests omit inactive-owner revocation.** [test_out29_autosend.py:233](/Users/michaelrickards/dev/bh2-OUT-29/backend/tests/test_out29_autosend.py:233). `owner_left` changes `role`, never `is_active`. A business-grant implementation checking only `role == "owner"` could continue automatic contact after the owner is deactivated. Add deactivation during search. The requested revoke/regrant test proving a fresh business-grant audit snapshot is also absent; the existing campaign test does not exercise that new permission. **Review-1 #3 remains partial**, although revocation, demotion, entitlement loss, pause and pace-write preservation are now covered.
+
+3. **P2 — Provider-message identity remains untested.** [test_out29_reply_body.py:167](/Users/michaelrickards/dev/bh2-OUT-29/backend/tests/test_out29_reply_body.py:167), [test_out29_reply_body.py:92](/Users/michaelrickards/dev/bh2-OUT-29/backend/tests/test_out29_reply_body.py:92). `incoming()` assigns the same value to database `id` and `provider_message_id`. Both capture and backfill could pass the database UUID to Gmail, pass every test, and fail to retrieve real replies—including opt-outs. Use distinct IDs and assert the provider receives its own ID while storage updates the database row. **Review-1 #5 remains partial**; transport parsing and API/tool wiring coverage are otherwise materially improved.
+
+4. **P2 — The inactivity test never tests inactivity.** [test_out29_warmup.py:124](/Users/michaelrickards/dev/bh2-OUT-29/backend/tests/test_out29_warmup.py:124). Despite its name and description, it inserts 19 recent sends. An implementation using `if cold and cold < 20` would reject 19 but promote an inbox with zero recent sends. Add zero-volume and old-history-only cases. **Review-1 #8 remains partial:** the ticket now defines the policy, but its original failure scenario remains unproved.
+
+5. **P2 — Cards protected by `automation` alone can still be dismissed.** [test_out29_autosend.py:294](/Users/michaelrickards/dev/bh2-OUT-29/backend/tests/test_out29_autosend.py:294). The protected marker case contains `raised_by`, but no case contains `automation` without `raised_by`. A dismissal query that ignores `automation` passes while withdrawing a card the updated ticket explicitly preserves. Add that card to the exact preserved set. **Review-1 #10 remains partial**; executing cards, foreign cards and the dispatched recipient are now checked.
+
+6. **P2 — Shared-brand capacity is not tested while allocating new cards.** [test_out29_autosend.py:391](/Users/michaelrickards/dev/bh2-OUT-29/backend/tests/test_out29_autosend.py:391), [test_out29_autosend.py:402](/Users/michaelrickards/dev/bh2-OUT-29/backend/tests/test_out29_autosend.py:402). The brand test starts completely exhausted; the two-inbox test stays below the brand limit. An implementation could independently allocate each inbox’s room without subtracting newly raised or existing cards from shared brand capacity. Both tests pass, yet the dashboard again offers more approvals than can send. Test partially remaining brand capacity shared across inboxes, including an existing open card. **Review-1 #12 remains partial**; persisted defaults, actual ordering, held usage and real-action warm-up tests are addressed.
+
+Review-1 findings **#1, #4, #6, #7, #9 and #11 are resolved by inspection**. In particular, the stopped-recipient and stale-health fixture defects are corrected. Findings **#2, #3, #5, #8, #10 and #12** remain partial for the reasons above.
+
+Verification: the project interpreter reached pytest setup, then failed because no writable temporary directory exists. I continued with code inspection as requested. I found no additional definite harness defect, but cannot certify runtime failures as exclusively missing behaviour. No files changed; the uncommitted `backend/db.py` logging change was excluded.
+
+**CHANGES REQUESTED.**

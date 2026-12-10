@@ -121,15 +121,40 @@ def test_a_clean_inbox_steps_up_to_twenty_at_its_daily_check(h):
     assert box(h)["warmup_stage"] == 20 and len(log(h)) == 1
 
 
-def test_no_recent_sending_is_not_a_clean_record(h):
-    """Codex review 1, finding 8: ten sending days long ago and nothing sent in
-    the last 14 days proves nothing; it must have sent at least 20 cold
-    emails in the last 14 UK days to step up."""
+@pytest.mark.parametrize("recent", ["none", "old_only", "nineteen"])
+def test_no_recent_sending_is_not_a_clean_record(h, recent):
+    """Codex reviews 1 and 2, finding 8/4: ten sending days long ago and little
+    or nothing sent in the last 14 days proves nothing; it must have sent at
+    least 20 cold emails in the last 14 UK days to step up."""
     inbox(h, sending_days=10, warmup_stage=10)
-    history(h, 19, days=14)
+    if recent == "old_only":
+        history_before(h, 60, ending_days_ago=20)
+    elif recent == "nineteen":
+        history(h, 19, days=14)
     daily_pass(h)
     assert box(h)["warmup_stage"] == 10 and log(h) == []
     assert any("20 cold emails" in u for u in warmup().status(h.s, A, BOX, NOW)["unmet"])
+
+
+def test_another_businesss_inbox_is_never_stepped_or_read(h):
+    """Codex review 2, finding 1: the warm-up is scoped by business."""
+    from test_outreach_send import B, FOREIGN
+    add(h.s, "mailboxes", business_id=B, mailbox_id=FOREIGN, enabled=True, daily_cap=20, warmup_stage=10,
+        sending_days=12, health_status="pass", health_checked_at=STAMP, health_evidence=json.dumps(PASS))
+    h.s.commit()
+    try:
+        out = warmup().step(h.s, A, FOREIGN, NOW)
+        h.s.commit()
+    except ImportError:
+        raise
+    except Exception:
+        h.s.rollback()
+        out = {"stepped": False}
+    assert out["stepped"] is False
+    stage = h.s.execute(text("SELECT warmup_stage FROM outreach_mailboxes WHERE business_id = :b"), {"b": B}).scalar()
+    assert stage == 10
+    with pytest.raises(Exception):
+        warmup().status(h.s, A, FOREIGN, NOW)
 
 
 def test_nine_sending_days_is_not_enough(h):

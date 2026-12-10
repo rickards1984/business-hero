@@ -230,7 +230,7 @@ def _meanwhile(h, monkeypatch, change):
     monkeypatch.setattr(h.m, "search_before_claim", search_then_change)
 
 
-@pytest.mark.parametrize("change", ["revoked", "owner_left", "entitlement_lost", "paused"])
+@pytest.mark.parametrize("change", ["revoked", "owner_left", "owner_deactivated", "entitlement_lost", "paused"])
 def test_a_change_during_the_send_stops_it(h, monkeypatch, change):
     on(h)
 
@@ -239,6 +239,8 @@ def test_a_change_during_the_send_stops_it(h, monkeypatch, change):
             autopilot.revoke_business(other, h.b, OWNER)
         elif change == "owner_left":
             other.execute(text("UPDATE business_members SET role = 'member' WHERE user_id = :u"), {"u": OWNER})
+        elif change == "owner_deactivated":
+            other.execute(text("UPDATE business_members SET is_active = :f WHERE user_id = :u"), {"f": False, "u": OWNER})
         elif change == "entitlement_lost":
             other.execute(text("UPDATE businesses SET feature_flags = :f WHERE id = :b"),
                           {"f": json.dumps({"outreach": False}), "b": A})
@@ -247,6 +249,43 @@ def test_a_change_during_the_send_stops_it(h, monkeypatch, change):
     _meanwhile(h, monkeypatch, apply)
     out = autopilot.send_next(h.s, h.b, CAMPAIGN, moment=NOW, rng=lambda: 0.0)
     assert out["sent"] is None and h.p.sends == []
+
+
+def test_a_switch_turned_on_again_by_another_owner_is_theirs(h):
+    """Codex review 2, finding 2: after off and on again, each automatic send
+    records the permission that holds NOW, not the first one."""
+    second = uid("second-owner")
+    insert(h.s, "business_members", business_id=A, user_id=second, role="owner", is_active=True)
+    h.s.commit()
+    on(h)
+    autopilot.revoke_business(h.s, h.b, OWNER)
+    autopilot.grant_business(h.s, h.b, second)
+    out = autopilot.send_next(h.s, h.b, CAMPAIGN, moment=NOW, rng=lambda: 0.0)
+    assert out["sent"]
+    snapshot = json.loads(h.s.execute(text("SELECT authority_snapshot FROM outreach_messages WHERE action_id = :id"),
+                                      {"id": out["sent"]}).scalar())
+    assert snapshot["granted_by"] == second
+    h.s.execute(text("UPDATE business_members SET is_active = :f WHERE user_id = :u"), {"f": False, "u": second})
+    h.s.commit()
+    recipients(h, 1)
+    later = autopilot.send_next(h.s, h.b, CAMPAIGN, moment=NOW + timedelta(minutes=5), rng=lambda: 0.0)
+    assert later["sent"] is None and len(h.p.sends) == 1
+
+
+def test_a_forged_switch_in_another_business_sends_nothing(h):
+    """Business B's settings naming A's owner as the grantor: void, because
+    the grantor must be B's own active owner."""
+    from types import SimpleNamespace
+    insert(h.s, "businesses", id=B, plan_tier="business", feature_flags="{}", subscription_status="active",
+           is_active=True)
+    insert(h.s, "business_settings", business_id=B, settings=json.dumps(
+        {"outreach_autosend": {"on": True, "granted_by": OWNER, "granted_at": STAMP}}))
+    h.s.commit()
+    foreign = SimpleNamespace(id=B, name="Other", timezone="Europe/London", plan_tier="business", feature_flags={},
+                              subscription_status="active", is_active=True, trial_ends_at=None)
+    assert autopilot.valid_grant(h.s, foreign, uid("foreign-campaign"))[0] is None
+    autopilot.run_due(h.s, moment=NOW)
+    assert h.p.sends == []
 
 
 def test_a_switch_off_during_a_send_is_never_undone(h, monkeypatch):
@@ -292,12 +331,14 @@ def test_switching_on_withdraws_only_arias_own_waiting_cards(h):
                                   {"campaign_id": CAMPAIGN, "enrolment_id": str(owner_enrolment), "step_id": STEP},
                                   owner_name="Owner")["proposal"]
     tap = _card_row(h, payload={"campaign_id": CAMPAIGN, "enrolment_id": str(uuid.uuid4()), "raised_by": "automation"})
+    marked = _card_row(h, payload={"campaign_id": CAMPAIGN, "enrolment_id": str(uuid.uuid4()),
+                                   "automation": "outreach_autopilot"})
     executing = _card_row(h, status="executing")
     foreign = _card_row(h, business=B)
     autopilot.grant_business(h.s, h.b, OWNER)
     assert status_of(h, arias["id"]) == "dismissed"
-    assert [status_of(h, c) for c in (owners["id"], tap, executing, foreign)] == \
-        ["proposed", "proposed", "executing", "proposed"]
+    assert [status_of(h, c) for c in (owners["id"], tap, marked, executing, foreign)] == \
+        ["proposed", "proposed", "proposed", "executing", "proposed"]
     out = autopilot.send_next(h.s, h.b, CAMPAIGN, moment=NOW, rng=lambda: 0.0)
     assert out["sent"] and len(h.p.sends) == 1
     sent = json.loads(h.s.execute(text("SELECT payload FROM aria_actions WHERE id = :id"), {"id": out["sent"]}).scalar())
@@ -397,6 +438,27 @@ def test_the_brands_day_limits_the_cards_too(h):
     sent_today(h, 3, BRAND)
     recipients(h, 2)
     assert outreach_research._prepare_cards(h.s, h.b, due_ids(h)) == []
+
+
+def test_the_brands_remaining_day_is_shared_across_its_inboxes(h):
+    """Codex review 2, finding 6: brand limit 5; 1 already sent and 1 card
+    already open; two inboxes each with room: 3 new cards in all, not 3 each."""
+    from services import outreach_research
+    h.s.execute(text("UPDATE outreach_settings SET business_daily_cap = 5"))
+    h.s.execute(text("UPDATE outreach_mailboxes SET daily_cap = 20, warmup_stage = 10, sending_days = 6"))
+    h.s.commit()
+    add(h.s, "mailboxes", mailbox_id=DEFAULT, enabled=True, daily_cap=20, warmup_stage=10, sending_days=6,
+        health_status="pass", health_checked_at=STAMP,
+        health_evidence=json.dumps({"domain_control": True, "spf": "pass", "dkim": "pass", "dmarc": "pass",
+                                    "from_aligned": True}))
+    h.s.commit()
+    sent_today(h, 1, BRAND)
+    aria_actions.propose(h.s, h.b, None, "send_outreach",
+                         {"campaign_id": CAMPAIGN, "enrolment_id": ENROLMENT, "step_id": STEP})
+    second_campaign(h, mailbox=DEFAULT, due=4, stop_seeded=False)
+    recipients(h, 4)
+    outreach_research._prepare_cards(h.s, h.b, due_ids(h))
+    assert cards_on(h, BOX) + cards_on(h, DEFAULT) == 1 + 3
 
 
 def test_each_inbox_has_its_own_room(h):

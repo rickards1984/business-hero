@@ -11,8 +11,22 @@ Tests first. The OUT-7 reply harness; the provider fetch is a fake passed in
 # ruff: noqa: F811 - pytest fixtures imported from the harnesses are parameters by design
 from sqlalchemy import text
 
-from test_outreach_send import A, EMAIL, NOW, database, h, uid  # noqa: F401 - fixtures are used by name
-from test_outreach_replies import incoming, r, state  # noqa: F401
+import pytest
+
+from test_outreach_send import A, B, BOX, EMAIL, FOREIGN, NOW, STAMP, database, h, insert, uid  # noqa: F401
+from test_outreach_replies import r, state  # noqa: F401
+
+
+def incoming(r, *, ident="incoming", mailbox=BOX, business=A, sender=EMAIL, body=None):
+    """An inbound message whose database id and provider (Gmail) id DIFFER
+    (Codex review 2, finding 3). Returns (database id, provider id)."""
+    row, provider = uid(ident + ":" + business), "gmail-" + ident + "-" + business[:6]
+    insert(r.s, "email_messages", id=row, business_id=business, email_account_id=mailbox,
+           provider_message_id=provider, provider_thread_id="previous-thread", folder="INBOX",
+           from_email=sender, subject="Re: Previous", body_text=body, received_at=STAMP,
+           created_at=STAMP, updated_at=STAMP)
+    r.s.commit()
+    return row, provider
 
 
 class Fetch:
@@ -41,25 +55,25 @@ def body_of(r, ident):
 
 
 def test_a_reply_stored_without_its_body_has_it_fetched_and_kept(r):
-    ident = incoming(r, body=None)
-    fetch = Fetch({ident: "Thanks, what are your prices?"})
+    ident, pm = incoming(r)
+    fetch = Fetch({pm: "Thanks, what are your prices?"})
     seen = []
     scan(r, fetch, seen=seen)
-    assert fetch.calls == [ident]
+    assert fetch.calls == [pm]
     assert body_of(r, ident) == "Thanks, what are your prices?"
     assert seen and "what are your prices" in str(seen[0])        # classified on the real words
 
 
 def test_an_opt_out_in_the_body_is_honoured(r):
-    ident = incoming(r, body=None)
-    scan(r, Fetch({ident: "Please remove me from your list."}), category="question")
+    ident, pm = incoming(r)
+    scan(r, Fetch({pm: "Please remove me from your list."}), category="question")
     assert state(r) == "suppressed"
     assert r.s.execute(text("SELECT count(*) FROM outreach_suppressions WHERE business_id = :b"),
                        {"b": A}).scalar_one() == 1
 
 
 def test_a_failed_fetch_goes_to_the_owner_and_guesses_nothing(r):
-    ident = incoming(r, body=None)
+    ident, pm = incoming(r)
     scan(r, Fetch(error=RuntimeError("provider down")))
     assert body_of(r, ident) is None
     row = r.s.execute(text("SELECT resolution, category FROM outreach_replies WHERE inbound_email_id = :i"),
@@ -68,11 +82,11 @@ def test_a_failed_fetch_goes_to_the_owner_and_guesses_nothing(r):
 
 
 def test_only_mail_from_a_contacted_prospect_is_fetched(r):
-    stranger = incoming(r, ident="stranger", sender="someone-else@example.invalid", body=None)
-    prospect = incoming(r, ident="prospect-mail", body=None)
-    fetch = Fetch({prospect: "Interested, call me."})
+    stranger, stranger_pm = incoming(r, ident="stranger", sender="someone-else@example.invalid")
+    prospect, prospect_pm = incoming(r, ident="prospect-mail")
+    fetch = Fetch({prospect_pm: "Interested, call me."})
     scan(r, fetch)
-    assert stranger not in fetch.calls and fetch.calls == [prospect]
+    assert stranger_pm not in fetch.calls and fetch.calls == [prospect_pm]
     assert body_of(r, stranger) is None
 
 
@@ -84,18 +98,18 @@ def test_a_body_already_stored_is_never_fetched_again(r):
 
 
 def test_the_body_is_kept_to_twelve_thousand_characters(r):
-    ident = incoming(r, body=None)
-    scan(r, Fetch({ident: "x" * 20000}))
+    ident, pm = incoming(r)
+    scan(r, Fetch({pm: "x" * 20000}))
     assert len(body_of(r, ident)) == 12000
 
 
 def test_an_earlier_reply_gets_its_body_when_opened(r):
     """Replies captured before this fix: the reply screen fetches once."""
-    ident = incoming(r, body=None)
+    ident, pm = incoming(r)
     scan(r, Fetch(error=RuntimeError("down")))
     rid = r.s.execute(text("SELECT id FROM outreach_replies WHERE inbound_email_id = :i"), {"i": ident}).scalar()
     r.s.rollback()
-    fetch = Fetch({ident: "Can you do Tuesdays?"})
+    fetch = Fetch({pm: "Can you do Tuesdays?"})
     out = r.replies.original(r.s, r.b, reply_id=rid, fetch=fetch)
     assert out["body_text"] == "Can you do Tuesdays?" and out["status"] == "available"
     again = Fetch()
@@ -104,7 +118,7 @@ def test_an_earlier_reply_gets_its_body_when_opened(r):
 
 
 def test_an_unloadable_reply_says_so_plainly(r):
-    ident = incoming(r, body=None)
+    ident, pm = incoming(r)
     scan(r, Fetch(error=RuntimeError("down")))
     rid = r.s.execute(text("SELECT id FROM outreach_replies WHERE inbound_email_id = :i"), {"i": ident}).scalar()
     r.s.rollback()
@@ -122,8 +136,8 @@ def test_gmail_can_fetch_one_body():
 
 def test_an_opt_out_past_twelve_thousand_characters_still_counts(r):
     """Detection reads the whole fetched body; only what is stored is cut."""
-    ident = incoming(r, body=None)
-    scan(r, Fetch({ident: "x" * 13000 + "\nPlease remove me from your list."}))
+    ident, pm = incoming(r)
+    scan(r, Fetch({pm: "x" * 13000 + "\nPlease remove me from your list."}))
     assert state(r) == "suppressed" and len(body_of(r, ident)) == 12000
 
 
@@ -132,13 +146,13 @@ def test_an_opt_out_found_when_an_earlier_reply_is_opened_is_honoured(r):
     body arrives later and says "remove me", the prospect is suppressed then,
     and any email waiting for them is withdrawn."""
     from test_outreach_send import propose
-    ident = incoming(r, body=None)
+    ident, pm = incoming(r)
     scan(r, Fetch(error=RuntimeError("down")))
     rid = r.s.execute(text("SELECT id FROM outreach_replies WHERE inbound_email_id = :i"), {"i": ident}).scalar()
     r.s.execute(text("UPDATE outreach_enrolments SET state = 'active'"))   # as if resumed by the owner
     r.s.commit()
     card = propose(r)
-    r.replies.original(r.s, r.b, reply_id=rid, fetch=Fetch({ident: "Unsubscribe me please."}))
+    r.replies.original(r.s, r.b, reply_id=rid, fetch=Fetch({pm: "Unsubscribe me please."}))
     assert state(r) == "suppressed"
     assert r.s.execute(text("SELECT count(*) FROM outreach_suppressions WHERE business_id = :b"),
                        {"b": A}).scalar_one() == 1
@@ -148,18 +162,38 @@ def test_an_opt_out_found_when_an_earlier_reply_is_opened_is_honoured(r):
 # ------------------------------------------------ Codex review 1, finding 2 ---
 
 def test_another_business_with_the_same_address_and_message_id_is_untouched(r):
-    from test_outreach_send import B, BOX, STAMP, insert
-    ident = incoming(r, body=None)
+    """Business B's own inbox (FOREIGN) holds mail from the same address with
+    the same provider id: scanning A never fetches, stores or captures it."""
+    ident, pm = incoming(r)
     foreign = uid("foreign-inbound")
-    insert(r.s, "email_messages", id=foreign, business_id=B, email_account_id=BOX, provider_message_id=ident,
+    insert(r.s, "email_messages", id=foreign, business_id=B, email_account_id=FOREIGN, provider_message_id=pm,
            provider_thread_id="previous-thread", folder="INBOX", from_email=EMAIL, subject="Re: Previous",
            body_text=None, received_at=STAMP, created_at=STAMP, updated_at=STAMP)
     r.s.commit()
-    fetch = Fetch({ident: "Interested"})
+    fetch = Fetch({pm: "Interested"})
     scan(r, fetch)
-    assert fetch.calls == [ident]
+    assert fetch.calls == [pm]
     assert body_of(r, foreign) is None and body_of(r, ident) == "Interested"
     assert r.s.execute(text("SELECT count(*) FROM outreach_replies WHERE business_id = :b"), {"b": B}).scalar_one() == 0
+
+
+def test_original_never_reaches_another_businesss_reply(r):
+    """A's session asking for B's reply id: refused, nothing fetched or changed."""
+    from services import aria_actions
+    foreign = uid("foreign-inbound-2")
+    insert(r.s, "email_messages", id=foreign, business_id=B, email_account_id=FOREIGN, provider_message_id="gmail-b",
+           provider_thread_id="t", folder="INBOX", from_email=EMAIL, subject="Re", body_text=None,
+           received_at=STAMP, created_at=STAMP, updated_at=STAMP)
+    reply = uid("foreign-reply")
+    insert(r.s, "outreach_replies", id=reply, business_id=B, prospect_id=uid("foreign-prospect"), mailbox_id=FOREIGN,
+           inbound_email_id=foreign, category="unknown", confidence=0, classification_version=1, knowledge_refs="[]",
+           resolution="handed_over", received_at=STAMP, created_at=STAMP, updated_at=STAMP)
+    r.s.commit()
+    fetch = Fetch({"gmail-b": "B's private words"})
+    with pytest.raises(aria_actions.ActionRefused) as exc:
+        r.replies.original(r.s, r.b, reply_id=reply, fetch=fetch)
+    assert exc.value.status_code == 404 and fetch.calls == []
+    assert body_of(r, foreign) is None
 
 
 # ------------------------------------------------ Codex review 1, finding 5 ---
@@ -167,7 +201,7 @@ def test_another_business_with_the_same_address_and_message_id_is_untouched(r):
 def test_by_default_the_emails_own_inbox_provider_fetches_it(r):
     """No fetch passed: the provider of the account the email arrived in."""
     from test_outreach_send import DEFAULT
-    ident = incoming(r, body=None, mailbox=DEFAULT)
+    ident, pm = incoming(r, mailbox=DEFAULT)
     asked = []
 
     def fetch_body(account, provider_message_id):
@@ -176,7 +210,7 @@ def test_by_default_the_emails_own_inbox_provider_fetches_it(r):
     r.p.fetch_body = fetch_body
     r.replies.scan(r.s, r.b, classify=lambda _: {"category": "interested", "confidence": 100,
                                                  "classification_version": 1}, moment=NOW)
-    assert asked == [(DEFAULT, ident)]
+    assert asked == [(DEFAULT, pm)]
     assert body_of(r, ident) == "Interested, call me."
 
 
