@@ -215,11 +215,15 @@ def status_business(session, business) -> dict:
         owner = SimpleNamespace(id=bid)
         valid = aria_actions._is_active_owner(session, owner, whole["granted_by"]) and _entitled(session, bid)
         reason = None if valid else "The owner who switched it on is no longer the active owner, or outreach is off"
+    # Codex code review 1: OUT-11 campaign grants made before the business
+    # switch still send. Shown, and switched off by the same "Switch off".
+    legacy = [cid for cid in (doc.get(KEY) or {}) if valid_grant(session, business, cid)[0] is not None] if not whole else []
     dismissed = _parse(doc.get(OFFER_KEY))
-    offer = (not whole and earned >= TRUST_NEEDED
+    offer = (not whole and not legacy and earned >= TRUST_NEEDED
              and (dismissed is None or now() - dismissed >= OFFER_AGAIN))
     session.rollback()
     return {"on": bool(whole), "valid": bool(valid), "reason": reason, "earned": earned,
+            "campaign_grants": len(legacy),
             "needed": max(0, TRUST_NEEDED - earned), "offer": offer,
             "granted_by": (whole or {}).get("granted_by"), "granted_at": (whole or {}).get("granted_at")}
 

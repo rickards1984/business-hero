@@ -576,7 +576,10 @@ TOOL_DEFINITIONS.append({"type": "function", "function": {
                     "the owner. 'Contacted' is people first emailed in the period; 'accepted' means the provider "
                     "accepted an email, not that it was delivered; a rate is null when nobody was contacted. "
                     "Meetings and wins are only those the owner marked; never infer revenue from interest. "
-                    "Spend is not included (see get_outreach_research)."),
+                    "Spend is not included (see get_outreach_research). 'sending_today' explains today's sending: "
+                    "each inbox's sends against its limit and what sets that limit (warm-up stage, the owner's own "
+                    "limit, or the provider), its warm-up steps and what holds it back, replies and bounces today, "
+                    "emails waiting for approval, and whether automatic sending is on."),
     "parameters": {"type": "object", "properties": {
         "brand_id": {"type": "string", "format": "uuid"},
         "period": {"type": "string", "enum": ["week", "month", "all"], "default": "week"}},

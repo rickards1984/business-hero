@@ -153,8 +153,38 @@ def headroom(session, business, *, moment):
     return {'inboxes': out, 'near_ceiling': [b for b in out if b['near_ceiling']]}
 
 
-def _context(inbound):
-    return {'body': (inbound.get('body_text') or '')[:12000],
+QUOTE_START = re.compile(
+    r'^\s*(?:on .{1,300}\bwrote:?\s*$|-{2,}\s*original message\s*-{2,}|_{5,}\s*$|'
+    r'from:\s.+$|sent from my \w+|begin forwarded message)', re.I)
+OUR_FOOTER = re.compile(r'^\s*(?:unsubscribe|privacy):\s*https?://|^\s*sent on behalf of\b', re.I)
+
+
+def new_text(body):
+    """OUT-29 (Codex code review 1): the recipient's OWN words, without the
+    quoted history a reply carries. Every outreach email ends with
+    "Unsubscribe: <link>", so a reply quoting it must never read as an
+    opt-out. Stops at the first quote marker ("On … wrote:", "From:",
+    "-----Original Message-----"); drops '>' lines and our footer lines."""
+    kept = []
+    for line in str(body or '').splitlines():
+        if QUOTE_START.match(line):
+            break
+        if line.lstrip().startswith('>') or OUR_FOOTER.match(line):
+            continue
+        kept.append(line)
+    return '\n'.join(kept).strip()
+
+
+def _bounded(textual, limit=12000):
+    """Bounded for the classifier, keeping the start AND the end (a question
+    can be the last line of a long message)."""
+    textual = textual or ''
+    return textual if len(textual) <= limit else textual[:limit // 2] + '\n…\n' + textual[-(limit // 2):]
+
+
+def _context(inbound, full=None):
+    own = new_text(full if full is not None else inbound.get('body_text'))
+    return {'body': _bounded(own),
             'subject': (inbound.get('subject') or '')[:998]}
 
 
@@ -189,11 +219,12 @@ def _provider_fetch(account, provider_message_id):
     return fetch_body(account, provider_message_id)
 
 
-def _fetch_body(session, bid, message_id, fetch):
+def _fetch_text(session, bid, message_id, fetch):
     """OUT-29 A7: fetch a stored message's missing body through ITS account's
-    provider, keep the first 12,000 characters, and return the WHOLE text
-    (opt-out detection reads all of it). None on any failure: never guessed.
-    Outside any lock; commits only this one update."""
+    provider. Returns the WHOLE text, or None on any failure (never guessed).
+    Stores nothing: the caller keeps the body in the same transaction as what
+    it means (an opt-out, a captured reply), so neither can be lost alone
+    (Codex code review 1)."""
     from types import SimpleNamespace
     row = send.rows(session, 'email_messages', bid, 'AND id=:id', {'id': str(message_id)})
     if not row or row[0].get('body_text'):
@@ -210,12 +241,13 @@ def _fetch_body(session, bid, message_id, fetch):
         logging.getLogger(__name__).warning('Outreach reply body unavailable from the provider for one message')
         return None
     full = str(out.get('body_text') or '')
-    if not full.strip():
-        return None
+    return full if full.strip() else None
+
+
+def _keep_body(session, bid, message_id, full):
+    """In the caller's transaction: store the first 12,000 characters, once."""
     session.execute(text('UPDATE email_messages SET body_text=:t WHERE business_id=:b AND id=:id AND body_text IS NULL'),
-                    {'t': full[:BODY_KEPT], 'b': bid, 'id': str(message_id)})
-    session.commit()
-    return full
+                    {'t': full[:BODY_KEPT], 'b': str(bid), 'id': str(message_id)})
 
 
 def original(session, business, *, reply_id, fetch=None):
@@ -236,7 +268,7 @@ def original(session, business, *, reply_id, fetch=None):
         return {'body_text': None, 'status': 'unavailable', 'message': 'Original content unavailable.'}
     if message[0].get('body_text'):
         return {'body_text': message[0]['body_text'], 'status': 'available', 'message': 'Stored original message.'}
-    full = _fetch_body(session, bid, message[0]['id'], fetch or _provider_fetch)
+    full = _fetch_text(session, bid, message[0]['id'], fetch or _provider_fetch)
     if full is None:
         account = send.rows(session, 'email_accounts', bid, 'AND id=:a', {'a': str(reply['mailbox_id'])})
         session.rollback()
@@ -244,12 +276,14 @@ def original(session, business, *, reply_id, fetch=None):
                                                                    'your email provider')
         return {'body_text': None, 'status': 'unavailable',
                 'message': f"Couldn't load this email from {provider} just now. Open it in your inbox to read it."}
-    if OPT_OUT.search(full):
-        _start(session, bid)
+    # The body and what it means, in ONE transaction under the business lock.
+    _start(session, bid)
+    _keep_body(session, bid, message[0]['id'], full)
+    if OPT_OUT.search(new_text(full)):
         prospect = send.rows(session, 'outreach_prospects', bid, 'AND id=:p', {'p': str(reply['prospect_id'])})
         if prospect:
             _suppress(session, bid, prospect[0], 'unsubscribe', now())
-        session.commit()
+    session.commit()
     return {'body_text': full[:BODY_KEPT], 'status': 'available', 'message': 'Stored original message.'}
 
 
@@ -286,9 +320,9 @@ def scan(session, business, *, classify=None, moment=None, fetch=None):
             if _address(sender) in contacted:
                 wanted.append(str(mid))
     session.rollback()
-    full = {}
+    full = {}   # fetched outside any lock; stored below WITH the capture it belongs to
     for mid in wanted:
-        body = _fetch_body(session, bid, mid, fetch or _provider_fetch)
+        body = _fetch_text(session, bid, mid, fetch or _provider_fetch)
         if body is not None:
             full[mid] = body
     if not wanted and not stale:
@@ -330,7 +364,11 @@ def scan(session, business, *, classify=None, moment=None, fetch=None):
         identities = {(str(p['id']), str(m['campaign_id'])) for p, m in exact}
         matched = exact[0][1] if len(identities) == 1 else None
         p = exact[0][0] if matched else candidates[0][0]
-        optout = bool(OPT_OUT.search(full.get(str(incoming['id'])) or incoming.get('body_text') or ''))
+        fetched = full.get(str(incoming['id']))
+        if fetched is not None and not incoming.get('body_text'):
+            _keep_body(session, bid, incoming['id'], fetched)
+            incoming = {**incoming, 'body_text': fetched[:BODY_KEPT]}
+        optout = bool(OPT_OUT.search(new_text(fetched if fetched is not None else incoming.get('body_text'))))
         for candidate, _ in candidates:
             if optout:
                 _suppress(session, bid, candidate, 'unsubscribe', moment)
@@ -351,7 +389,7 @@ def scan(session, business, *, classify=None, moment=None, fetch=None):
     for rid, incoming, stamp in captured:
         with ai_costs.collect() as spent:
             try:
-                result = classify(_context(incoming)) if classify else {}
+                result = classify(_context(incoming, full.get(str(incoming['id'])))) if classify else {}
                 category, confidence = result.get('category', 'unknown'), result.get('confidence', 0)
                 if category not in CATEGORIES or type(confidence) not in (int, float) or not 0 <= confidence <= 100:
                     category, confidence = 'unknown', 0

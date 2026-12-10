@@ -253,3 +253,68 @@ def test_gmail_turns_an_html_only_message_into_text(monkeypatch):
     provider, _, _ = _gmail(monkeypatch, message)
     out = provider.fetch_body(object(), "gm-2")
     assert "<" not in out["body_text"] and "unsubscribe" in out["body_text"] and "Please" in out["body_text"]
+
+
+# ------------------------------------------------ Codex code review 1 ---
+
+QUOTED_FOOTER = ("Yes please, can we book a call?\n\nOn Mon, 7 Dec 2026 at 10:02, Synthetic Ltd <box@example.invalid> wrote:\n"
+                 "> A relevant synthetic offer.\n> Sent on behalf of Synthetic Ltd.\n"
+                 "> Unsubscribe: https://example.invalid/unsubscribe/abc\n")
+
+
+def test_a_reply_quoting_our_unsubscribe_footer_is_not_an_opt_out(r):
+    """Finding 1: every outreach email ends "Unsubscribe: <link>"; a positive
+    reply quoting it must never suppress the person."""
+    ident, pm = incoming(r)
+    scan(r, Fetch({pm: QUOTED_FOOTER}), category="interested")
+    assert state(r) != "suppressed"
+    assert r.s.execute(text("SELECT count(*) FROM outreach_suppressions WHERE business_id = :b"),
+                       {"b": A}).scalar_one() == 0
+
+
+def test_an_opt_out_above_the_quote_still_counts(r):
+    ident, pm = incoming(r)
+    scan(r, Fetch({pm: "Please remove me from your list.\n\n" + QUOTED_FOOTER.split("\n\n", 1)[1]}))
+    assert state(r) == "suppressed"
+
+
+def test_gmail_html_drops_the_quoted_history(monkeypatch):
+    import base64
+    from test_out29_reply_body import _gmail
+    enc = lambda s: base64.urlsafe_b64encode(s.encode()).decode()  # noqa: E731
+    html = ("<div>Sounds good, call me.</div><div class=\"gmail_quote\">On Mon wrote:<blockquote>"
+            "Unsubscribe: https://example.invalid/u</blockquote></div>")
+    provider, _, _ = _gmail(monkeypatch, {"id": "gm-3", "payload": {"mimeType": "text/html", "body": {"data": enc(html)}}})
+    out = provider.fetch_body(object(), "gm-3")["body_text"]
+    assert "Sounds good" in out and "Unsubscribe" not in out
+
+
+def test_an_opt_out_found_on_opening_is_never_lost(r, monkeypatch):
+    """Finding 2: the body is stored in the SAME transaction as the
+    suppression; if suppressing fails, nothing is kept and opening again
+    retries both."""
+    ident, pm = incoming(r)
+    scan(r, Fetch(error=RuntimeError("down")))
+    rid = r.s.execute(text("SELECT id FROM outreach_replies WHERE inbound_email_id = :i"), {"i": ident}).scalar()
+    r.s.rollback()
+    real = r.replies._suppress
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("worker stopped")
+    monkeypatch.setattr(r.replies, "_suppress", broken)
+    try:
+        r.replies.original(r.s, r.b, reply_id=rid, fetch=Fetch({pm: "Please remove me."}))
+    except RuntimeError:
+        r.s.rollback()
+    assert body_of(r, ident) is None
+    monkeypatch.setattr(r.replies, "_suppress", real)
+    r.replies.original(r.s, r.b, reply_id=rid, fetch=Fetch({pm: "Please remove me."}))
+    assert body_of(r, ident) == "Please remove me." and state(r) == "suppressed"
+
+
+def test_the_classifier_sees_a_question_at_the_end_of_a_long_reply(r):
+    """Finding 6: bounded, but keeping the start and the end."""
+    ident, pm = incoming(r)
+    seen = []
+    scan(r, Fetch({pm: "x" * 13000 + "\nCan you call me on Tuesday?"}), seen=seen)
+    assert seen and "Tuesday" in seen[0]["body"] and len(seen[0]["body"]) <= 12010

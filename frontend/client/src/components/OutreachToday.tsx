@@ -44,8 +44,10 @@ export default function OutreachToday({ businessId }: { businessId: string }) {
     <Stack spacing={1}>
       <Stack direction="row" spacing={1} alignItems="center" useFlexGap flexWrap="wrap">
         <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>Outreach today</Typography>
-        <Chip size="small" color={auto.on && auto.valid ? 'success' : 'default'}
-          label={auto.on && auto.valid ? `${assistantName} sends automatically` : 'You approve each email'} />
+        <Chip size="small" color={(auto.on && auto.valid) || auto.campaign_grants > 0 ? 'success' : 'default'}
+          label={auto.on && auto.valid ? `${assistantName} sends automatically`
+            : auto.campaign_grants > 0 ? `${auto.campaign_grants} campaign${auto.campaign_grants === 1 ? '' : 's'} send automatically`
+              : 'You approve each email'} />
       </Stack>
       {auto.offer && owner.data && <Alert severity="info" sx={{ '& .MuiAlert-message': { width: '100%' } }}>
         <Typography variant="body2">

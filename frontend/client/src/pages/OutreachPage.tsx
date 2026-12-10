@@ -143,6 +143,9 @@ function AutosendSwitch(c: Controls) {
     {st.on ? <>
       <Typography>{st.valid ? 'On: approved campaigns send by themselves within each inbox\'s limit, 90–120 seconds apart. Replies always wait for you.' : `On, but paused: ${st.reason}`}</Typography>
       <Button sx={{ alignSelf: 'flex-start' }} disabled={!c.owner || c.busy} onClick={() => c.write('DELETE', 'setup/autosend', {})}>Switch off</Button>
+    </> : st.campaign_grants > 0 ? <>
+      <Typography>{st.campaign_grants} campaign{st.campaign_grants === 1 ? '' : 's'} still send{st.campaign_grants === 1 ? 's' : ''} automatically under the older per-campaign setting.</Typography>
+      <Button sx={{ alignSelf: 'flex-start' }} disabled={!c.owner || c.busy} onClick={() => c.write('DELETE', 'setup/autosend', {})}>Switch off</Button>
     </> : st.needed > 0 ? <Typography>Off. Approve {st.needed} more email{st.needed === 1 ? '' : 's'} yourself and you can switch it on.</Typography> : <>
       <Typography>Off. You've approved {st.earned} emails yourself, so you can let approved campaigns send by themselves.</Typography>
       <Button variant="contained" sx={{ alignSelf: 'flex-start' }} disabled={!c.owner || c.busy} onClick={() => c.write('POST', 'setup/autosend', {})}>Switch on</Button>

@@ -474,8 +474,17 @@ def aria(business_id, arguments: dict) -> dict:
     try:
         session, business = _session_and_business(business_id)
         try:
-            return build(session, business, brand_id=arguments.get("brand_id"),
-                         period=arguments.get("period", "week"), include_spend=False)
+            out = build(session, business, brand_id=arguments.get("brand_id"),
+                        period=arguments.get("period", "week"), include_spend=False)
+            # OUT-29 (Codex code review 1): what Aria needs to explain why
+            # sending stopped or rose: today's sends, each inbox's limit and
+            # what sets it, the warm-up steps, and the automatic-sending switch.
+            try:
+                out["sending_today"] = today(session, business)
+            except Exception:
+                session.rollback()
+                out["sending_today"] = {"status": "unavailable"}
+            return out
         finally:
             session.rollback()
     except send.ActionRefused as exc:
@@ -526,7 +535,7 @@ def today(session, business, moment: Optional[datetime] = None) -> dict:
                         and status["next"]["sending_days_to_go"] == 0 else [],
                         "stepped_today": [s["to"] for s in stepped_today],
                         "own_limit": int(box["daily_cap"] or 20)})
-    room, _ = outreach_research._today_room(session, business, moment)
+    room, campaigns = outreach_research._today_room(session, business, moment)
     waiting = int(session.execute(text(
         "SELECT count(*) FROM aria_actions WHERE business_id = :b AND action_type = 'send_outreach' "
         "AND status = 'proposed' AND expires_at > :at"), {"b": bid, "at": send.now()}).scalar() or 0)
@@ -534,5 +543,5 @@ def today(session, business, moment: Optional[datetime] = None) -> dict:
     autosend = outreach_autopilot.status_business(session, business)
     return {"as_of": moment.isoformat(), "inboxes": inboxes, "sent_today": sum(sent.values()),
             "replies_today": replies["human"], "bounces_today": replies["bounces"],
-            "waiting_for_you": waiting, "room_left_today": max(0, sum(v for v in room["box"].values() if v > 0)),
-            "autosend": {k: autosend[k] for k in ("on", "valid", "offer", "needed", "earned")}}
+            "waiting_for_you": waiting, "room_left_today": outreach_research.left_today(room, campaigns),
+            "autosend": {k: autosend[k] for k in ("on", "valid", "offer", "needed", "earned", "campaign_grants")}}
