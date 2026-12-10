@@ -363,4 +363,13 @@ After staging is complete and saved in `audits/047-STAGING-REHEARSAL.md`, with y
 
 ### Production output
 
-_(to be filled in)_
+Run by Mike on `business-hero` (`oxblcmwhuwtobdhsfgyi`), 10 Dec 2026, from `audits/047-run/`, with his separate go-ahead; each result checked by Claude.
+
+| Step | Result |
+|---|---|
+| STEP 0 | all five `ready` |
+| STEP 0b | `snapshot_md5` `d8954dac465c97acf6c19fa1651f4745` (production's pre-047 record, for R1) |
+| STEP 1 | *Success. No rows returned.* (so production's primary keys were present: PRE checks them first) |
+| STEP 2 | tables_as_expected 5, client_privileges 0, backend_tables 5, maintain_recorded true, private_cards 0, messenger_conversations 0, **all_ok true** |
+
+**047 is applied on production.** The messenger stays off; no app code uses the new tables until MSG-1b.
