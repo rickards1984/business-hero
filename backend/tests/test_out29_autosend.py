@@ -162,10 +162,15 @@ def test_with_the_switch_on_every_ready_campaign_sends_by_itself(h):
 
 
 def test_run_due_sends_only_for_this_business(h):
-    """The other business has a due enrolment and no switch: nothing of its goes."""
+    """Codex review 4: business B is fully sendable but has no switch. A's
+    switch is on: only A's email goes, never B's."""
+    from out29_second_business import B_ADDRESS, seed_b
+    seed_b(h)
     on(h)
-    assert autopilot.run_due(h.s, moment=NOW) and len(h.p.sends) == 1
-    assert all(account == BOX for account, _ in h.p.sends)
+    autopilot.run_due(h.s, moment=NOW)
+    autopilot.run_due(h.s, moment=NOW + timedelta(minutes=5))
+    assert len(h.p.sends) == 1 and all(account == BOX for account, _ in h.p.sends)
+    assert not any(B_ADDRESS in json.dumps(m) for _, m in h.p.sends)
 
 
 def test_editing_the_wording_does_not_switch_it_off(h):
