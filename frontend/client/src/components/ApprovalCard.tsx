@@ -26,7 +26,17 @@ export interface Proposal {
   expires_at: string;
   error?: string | null;
   withhold_at?: string | null;   // OUT-13 core: the contact's first-email deadline
+  /** OUT-30 A1: who can act on an outreach card, and whether a person may approve it (server's word). */
+  kind?: 'owner' | 'automatic' | 'automatic_stopped' | 'invalid';
+  can_approve?: boolean;
 }
+
+/** What a card says when no person can approve it (OUT-30 A1), in the owner's words. */
+export const kindLine = (kind: string, name: string): string => ({
+  automatic: `${name} is sending this automatically. There is nothing for you to approve.`,
+  automatic_stopped: `Automatic sending stopped. ${name} will clear this card.`,
+  invalid: `This can't be sent. ${name} will clear it.`,
+} as Record<string, string>)[kind] || `This can't be sent. ${name} will clear it.`;
 
 const KIND: Record<Proposal['action_type'], { label: string; colour: string; approve: string; done: string }> = {
   send_outreach: { label: 'Outreach email', colour: '#1F5FBF', approve: 'Approve and send', done: 'Provider accepted (delivery not confirmed)' },
@@ -97,7 +107,8 @@ export default function ApprovalCard({ proposal, onChanged }: { proposal: Propos
   // OUT-13 core: past the contact's deadline nothing about them is shown and
   // the email can't be approved, by the server's word or the browser's clock.
   const withheldNow = !!p.withheld || pastWithholdAt(card, tick);
-  const open = card.status === 'proposed' && !expired && !withheldNow;
+  const noApprove = card.can_approve === false || (!!card.kind && card.kind !== 'owner');
+  const open = card.status === 'proposed' && !expired && !withheldNow && !noApprove;
 
   // The server is the authority. After a conflict or a lost reply, re-read
   // the card rather than keep showing a live Approve button (Codex review 1).
@@ -118,6 +129,14 @@ export default function ApprovalCard({ proposal, onChanged }: { proposal: Propos
     setBusy(true);
     setMessage('');
     try {
+      if (outreach && path === '/approve') {
+        // OUT-30 A1: a card on screen may be stale (automatic sending was switched on
+        // since). Re-read it first; if a person can no longer approve it, say so and stop.
+        const fresh: Proposal = await (await apiRequest('GET', `/v1/aria/actions/${card.id}`)).json();
+        setCard(fresh);
+        onChanged?.(fresh);
+        if (fresh.status !== 'proposed' || fresh.can_approve === false) { return; }
+      }
       const r = await apiRequest(method, `/v1/aria/actions/${card.id}${path}`, body);
       const updated: Proposal = await r.json();
       setCard(updated);
@@ -160,8 +179,13 @@ export default function ApprovalCard({ proposal, onChanged }: { proposal: Propos
     <Paper variant="outlined" sx={{ p: 2, borderRadius: 3, maxWidth: 560, alignSelf: 'flex-start', width: '100%', overflowWrap: 'anywhere' }}>
       <Stack spacing={1.25}>
         <Typography variant="caption" sx={{ fontWeight: 700, letterSpacing: 0.4, textTransform: 'uppercase', color: kind.colour }}>
-          {kind.label} · needs your approval
+          {kind.label}{noApprove ? '' : ' · needs your approval'}
         </Typography>
+        {noApprove && card.status === 'proposed' && !expired && (
+          <Alert severity={card.kind === 'automatic' ? 'info' : 'warning'} data-testid="kind-line">
+            {kindLine(card.kind || 'invalid', assistantName)}
+          </Alert>
+        )}
 
         {editing ? (
           <Stack spacing={1}>

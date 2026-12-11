@@ -15,6 +15,7 @@ One function, `build`, computes every number for the screen and for Aria's
 Reads are tenant-scoped by business_id on every table; nothing here sends.
 """
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Optional
 
 from sqlalchemy import text
@@ -273,10 +274,20 @@ def _needs_you(session, bid: str, rec: dict, brand: Optional[str], replies: list
                moment: datetime) -> dict:
     from services import outreach_billing
     waiting = sum(1 for r in replies if r["category"] in HUMAN and r["resolution"] in ("pending", "handed_over"))
-    approvals = 0
+    approvals, queued = 0, 0
+    from services import outreach_autopilot
+    cache = {}
     for kind, payload in session.execute(text(
             "SELECT action_type, payload FROM aria_actions WHERE business_id = :b AND status = 'proposed' "
-            "AND action_type IN ('send_outreach', 'reply_outreach')"), {"b": bid}):
+            "AND action_type IN ('send_outreach', 'reply_outreach')"), {"b": bid}).fetchall():
+        if kind == "send_outreach":
+            # OUT-30 A1: only a card a person can approve is "waiting for you"; the ones Aria is
+            # sending are counted apart; stopped and invalid ones are counted nowhere.
+            who = outreach_autopilot.kind_of(session, SimpleNamespace(id=bid), send.loads(payload) or {}, cache)
+            if who == "automatic":
+                queued += 1
+            if who != "owner":
+                continue
         if brand is None:
             approvals += 1
             continue
@@ -313,7 +324,7 @@ def _needs_you(session, bid: str, rec: dict, brand: Optional[str], replies: list
         seen = _parse(first_seen)
         if seen:
             entry["oldest_days"] = max(entry["oldest_days"], (moment - seen).days)
-    return {"replies_waiting": waiting, "approvals": approvals,
+    return {"replies_waiting": waiting, "approvals": approvals, "queued_automatically": queued,
             "failures": {"emails": failed, "paused_inboxes": paused, "awaiting_payment": awaiting},
             "erasure_held": held}
 
@@ -587,7 +598,7 @@ def today(session, business, moment: Optional[datetime] = None) -> dict:
                         "own_limit": int(box["daily_cap"] or 20)})
     room, campaigns = outreach_research._today_room(session, business, moment)
     session.rollback()
-    from services import aria_actions, outreach_limits
+    from services import outreach_limits
     # OUT-30 A1: only a card a person can approve is "waiting for you"; the ones Aria is sending are counted apart.
     kinds, cache = {"owner": 0, "automatic": 0}, {}
     for (payload,) in session.execute(text(
@@ -611,7 +622,10 @@ def today(session, business, moment: Optional[datetime] = None) -> dict:
     rest = plan_all[COMING_UP_SHOWN:]
     coming = {"items": shown_now, "more_today": sum(1 for i in rest if i["when"] == "today"),
               "waiting": sum(1 for i in rest if i["when"] == "waiting")}
+    pace = send._parse((_doc(session, bid).get(outreach_autopilot.PACE_KEY) or {}).get("next_at"))
+    next_in = max(1, int((pace - moment).total_seconds() // 60) + 1) if pace and pace > moment and autosend["on"] else None
     return {"as_of": moment.isoformat(), "inboxes": inboxes, "sent_today": shared["emails_sent"],
+            "next_automatic_minutes": next_in,
             "automatic_today": shared["automatic"], "replies_you_sent_today": shared["replies_you_sent"],
             "replies_today": replies["human"], "bounces_today": replies["bounces"],
             "waiting_for_you": kinds["owner"], "being_sent_automatically": kinds["automatic"],

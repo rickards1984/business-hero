@@ -5,6 +5,9 @@ import { useQueryClient } from '@tanstack/react-query';
 import { apiRequest } from '@/lib/queryClient';
 import { OutreachRecord, outreachError, useOutreachData, useOutreachOwner } from '@/hooks/useOutreachData';
 import { useAssistantName } from '@/hooks/useAssistantName';
+import { BRAND, type Tone } from '@/lib/outreachTheme';
+import { Pill } from '@/components/OutreachLimits';
+import LinearProgress from '@mui/material/LinearProgress';
 
 // OUT-29 B2 (Mike, 10 Dec 2026): "a summary of the campaign/sends in the
 // dashboard each day", with the Outreach dashboard a click away. One quiet
@@ -19,6 +22,50 @@ export function inboxLine(i: OutreachRecord): string {
     parts.push(`${i.next.stage} a day after ${i.next.sending_days_to_go} more sending day${i.next.sending_days_to_go === 1 ? '' : 's'}`);
   } else if ((i.holding || []).length) parts.push(`staying at ${i.limit} for now: ${i.holding[0]}`);
   return parts.join(' · ');
+}
+
+/** What an inbox's `state` means, in the owner's words. Never "done" for an inbox that simply cannot send. */
+export function stateWords(state: string | null | undefined): string {
+  return ({
+    sending: 'Sending',
+    done_for_today: 'Done for today',
+    paused: 'Paused',
+    check_not_run: "Waiting for today's inbox check",
+    check_failed: 'Inbox check failed',
+    outside_hours: 'Waiting for 9am',
+    weekend: 'Back on Monday',
+    not_registered: 'Not set up for outreach yet',
+  } as Record<string, string>)[state || ''] || 'Checking';
+}
+export function stateTone(state: string | null | undefined): Tone {
+  return state === 'sending' || state === 'done_for_today' ? 'good'
+    : state === 'check_failed' || state === 'not_registered' ? 'bad' : 'wait';
+}
+
+/** The Outreach Home's first block (B1.1): per inbox, sent X of Y today, a bar, a status word, the next email. */
+export function TodayStrip({ today }: { today: OutreachRecord }) {
+  const boxes = (today.inboxes || []) as OutreachRecord[];
+  if (boxes.length === 0) return null;
+  const next = today.next_automatic_minutes as number | null | undefined;
+  return <Stack spacing={1.5} data-testid="today-strip">
+    <Box sx={{ display: 'grid', gap: 1.5, gridTemplateColumns: { xs: '1fr', sm: 'repeat(auto-fit, minmax(280px, 1fr))' } }}>
+      {boxes.map(i => {
+        const limit = Number(i.limit ?? 0), sent = Number(i.sent_today ?? 0);
+        const tone = stateTone(i.state);
+        const colour = { good: BRAND.green, wait: BRAND.amber, bad: BRAND.red, info: BRAND.indigo }[tone];
+        return <Paper key={i.mailbox_id} variant="outlined" sx={{ p: 2, borderRadius: 3, borderTop: `4px solid ${colour}` }}>
+          <Stack spacing={1}>
+            <Typography variant="body2" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>{i.address || 'An inbox'}</Typography>
+            <Typography sx={{ fontSize: 28, fontWeight: 800, lineHeight: 1.1 }}>{sent}<Box component="span" sx={{ fontSize: 16, fontWeight: 500, color: 'text.secondary' }}> of {limit} sent today</Box></Typography>
+            <LinearProgress variant="determinate" value={limit ? Math.min(100, (sent / limit) * 100) : 0}
+              aria-label={`${sent} of ${limit} sent today`} sx={{ height: 8, borderRadius: 4, bgcolor: 'action.hover', '& .MuiLinearProgress-bar': { background: BRAND.gradient } }} />
+            <Box><Pill tone={tone}>{stateWords(i.state)}</Pill></Box>
+          </Stack>
+        </Paper>;
+      })}
+    </Box>
+    {next ? <Typography variant="body2" color="text.secondary">Next email in about {next} min.</Typography> : null}
+  </Stack>;
 }
 
 export default function OutreachToday({ businessId }: { businessId: string }) {
