@@ -229,6 +229,7 @@ Part B, vitest (`cd frontend && npx --no-install vitest run`, part of `./check.s
 - Codex packet review 1: CHANGES REQUESTED (`audits/OUT-30-CODEX-PACKET-REVIEW-1.md`); answered in this revision (table below).
 - Codex packet review 2: CHANGES REQUESTED, three P2s (`audits/OUT-30-CODEX-PACKET-REVIEW-2.md`), answered below.
 - Codex packet review 3: CHANGES REQUESTED, two P2s on the limits oracle (`audits/OUT-30-CODEX-PACKET-REVIEW-3.md`); answered below. Three packet cycles used; **Mike agreed a 4th Codex check** and decided D1–D4 (11 Dec 2026, above). Codex packet review 4: CHANGES REQUESTED, two P2s (`audits/OUT-30-CODEX-PACKET-REVIEW-4.md`), answered below.
+- **Mike, 11 Dec 2026: packet accepted** after review 4's answers ("Approve ticket, write tests"). Next: failing tests (Claude, Opus) → Codex test review → Mike's yes → implementation (Sonnet).
 
 ### Codex packet review 1: where each finding is answered
 
