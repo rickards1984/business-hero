@@ -230,6 +230,7 @@ Part B, vitest (`cd frontend && npx --no-install vitest run`, part of `./check.s
 - Codex packet review 2: CHANGES REQUESTED, three P2s (`audits/OUT-30-CODEX-PACKET-REVIEW-2.md`), answered below.
 - Codex packet review 3: CHANGES REQUESTED, two P2s on the limits oracle (`audits/OUT-30-CODEX-PACKET-REVIEW-3.md`); answered below. Three packet cycles used; **Mike agreed a 4th Codex check** and decided D1–D4 (11 Dec 2026, above). Codex packet review 4: CHANGES REQUESTED, two P2s (`audits/OUT-30-CODEX-PACKET-REVIEW-4.md`), answered below.
 - **Mike, 11 Dec 2026: packet accepted** after review 4's answers ("Approve ticket, write tests"). Next: failing tests (Claude, Opus) → Codex test review → Mike's yes → implementation (Sonnet).
+- **Failing tests written** (11 Dec 2026): `backend/tests/test_out30_cards.py` (A1, 46), `test_out30_limits.py` (A2, 37), `test_out30_counts.py` (A3–A4, 27), `test_out30_rls.py` (Postgres locks, 2), `frontend/client/src/components/Out30.test.tsx` (Part B, 25). Every failure is a missing function, module or behaviour; the few that pass today are guards on behaviour that must not regress (the duplicate-card guard, returned failed/executing cards left alone, staff refused, owner cards keep Approve).
 
 ### Codex packet review 1: where each finding is answered
 
