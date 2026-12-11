@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Box, Button, Paper, Stack, Typography } from '@mui/material';
 import { OutreachRecord, useOutreachData } from '@/hooks/useOutreachData';
+import { useClockTick, withheld } from '@/lib/outreachWithhold';
 import { BRAND, toneBg, toneColour, type Tone } from '@/lib/outreachTheme';
 import { CardSkeleton, formatWhen } from '@/lib/ownerFields';
 import { Pill } from '@/components/OutreachLimits';
@@ -51,6 +52,7 @@ function RowDetail({ businessId, enrolmentId, campaignId, step }: { businessId: 
 export function ComingUp({ businessId, today }: { businessId: string; today: OutreachRecord }) {
   const up = today.coming_up as { items: OutreachRecord[]; more_today: number; waiting: number } | undefined;
   const [open, setOpen] = useState('');
+  const tick = useClockTick();   // OUT-13: a row is withheld at its person's deadline by the browser's clock too
   if (!up) return null;
   const on = !!today.autosend?.on || (today.autosend?.campaign_grants || 0) > 0;
   const owner = today.waiting_for_you || 0;
@@ -60,14 +62,15 @@ export function ComingUp({ businessId, today }: { businessId: string; today: Out
         : 'Automatic sending is off, so nothing goes until you approve it.'}</Typography>
       : up.items.length === 0 ? <Typography variant="body2" color="text.secondary">Nothing is due. When someone is, they will appear here.</Typography>
         : <Stack spacing={1}>
-          {up.items.map(i => {
+          {up.items.map(row => {
+            const i = withheld(row, tick);
             const tone: Tone = i.when === 'today' ? 'good' : 'wait';
             const id = String(i.enrolment_id);
             return <Paper key={id} variant="outlined" sx={{ p: 1.5, borderRadius: 2, bgcolor: toneBg(tone) }}>
               <Stack direction="row" spacing={1} alignItems="center" justifyContent="space-between" useFlexGap flexWrap="wrap">
                 <Box sx={{ minWidth: 0, flex: '1 1 200px' }}>
-                  <Typography sx={{ fontWeight: 700, overflowWrap: 'anywhere' }}>{i.company || 'A company'}</Typography>
-                  <Typography variant="body2" color="text.secondary">{[i.role, stepWords(Number(i.step))].filter(Boolean).join(' · ')}</Typography>
+                  <Typography sx={{ fontWeight: 700, overflowWrap: 'anywhere' }}>{i.details_withheld ? 'Details withheld' : (i.company || 'A company')}</Typography>
+                  <Typography variant="body2" color="text.secondary">{[i.details_withheld ? null : i.role, stepWords(Number(i.step))].filter(Boolean).join(' · ')}</Typography>
                 </Box>
                 <Pill tone={tone}>{i.when === 'today' ? 'Today' : 'Waiting'}</Pill>
                 <Button size="small" sx={{ minHeight: 44 }} onClick={() => setOpen(open === id ? '' : id)}>{open === id ? 'Hide the email' : 'See the email'}</Button>

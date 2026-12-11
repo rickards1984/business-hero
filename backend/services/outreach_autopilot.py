@@ -392,6 +392,7 @@ def clear_stranded(session, business, moment: Optional[datetime] = None, *, spar
     enrolment, usage, job, message or pace record."""
     moment = moment or now()
     bid = str(business.id)
+    spare_after = None
     if spare_in_flight:
         # Called from a switch-off: an attempt that holds the pace slot right now may be
         # between propose and approve. Its approve re-reads the permission under lock and
@@ -402,9 +403,11 @@ def clear_stranded(session, business, moment: Optional[datetime] = None, *, spar
         slot, reserved, claimed = _parse(pace.get("next_at")), _parse(pace.get("reserved_at")), _parse(pace.get("last_claim_at"))
         # In flight = a slot reserved and not yet claimed. An ordinary cooldown after a send (its claim
         # is recorded at or after its reservation) is not in flight: its cards are cleared.
-        if slot is not None and moment < slot and pace.get("token") and (
-                reserved is None or claimed is None or claimed < reserved):
-            return []
+        # Only the in-flight attempt's OWN card (raised at or after its reservation) is spared; a legacy
+        # record with no `reserved_at` cannot say which card that is, so it spares nothing.
+        if slot is not None and moment < slot and pace.get("token") and reserved is not None and (
+                claimed is None or claimed < reserved):
+            spare_after = reserved
     found = session.execute(text(
         "SELECT id, payload, created_at FROM aria_actions WHERE business_id = :b "
         "AND action_type = 'send_outreach' AND status = 'proposed' ORDER BY created_at, id"),
@@ -416,6 +419,8 @@ def clear_stranded(session, business, moment: Optional[datetime] = None, *, spar
         session.rollback()
         made = _parse(created)
         age = moment - made if made else None
+        if spare_after is not None and made is not None and made >= spare_after:
+            continue
         if kind == "owner" or (kind == "automatic" and (age is None or age < STRANDED_AFTER)):
             continue
         try:
@@ -629,6 +634,16 @@ def run_due(session, *, moment: Optional[datetime] = None) -> list:
 PLAN_SCAN = 200   # due emails looked at per campaign: more is never shown
 
 
+def _withhold_at(session, bid: str, p: dict) -> Optional[str]:
+    """OUT-13: the first-email deadline while it can still apply (no notice given, not contacted), else None."""
+    if not p or p.get("notice_provided_at") or not p.get("captured_at"):
+        return None
+    from services import outreach_erasure
+    if str(p["id"]) in outreach_erasure.contacted_ids(session, bid, [str(p["id"])]):
+        return None
+    return outreach_erasure.deadline(p).isoformat()
+
+
 def plan(session, business, moment: Optional[datetime] = None, limit: Optional[int] = 10) -> list:
     """What will be sent next, in the order run_due/send_next will take it, and
     what stops the rest. Read-only: it writes nothing, reserves nothing, and
@@ -695,7 +710,8 @@ def plan(session, business, moment: Optional[datetime] = None, limit: Optional[i
             prospects[pid] = found[0] if found else {}
         p = prospects[pid]
         return {"enrolment_id": str(e["id"]), "campaign_id": cid, "company": p.get("company"),
-                "role": p.get("role"), "step": int(e["next_step"]) + 1, "when": when, "reason": reason}
+                "role": p.get("role"), "step": int(e["next_step"]) + 1, "when": when, "reason": reason,
+                "withhold_at": _withhold_at(session, bid, p)}
 
     queues = {cid: due_enrolments(session, bid, cid, moment) for cid in cids}
     heads = {cid: next(queues[cid], None) for cid in cids}

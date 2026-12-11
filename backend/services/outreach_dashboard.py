@@ -669,7 +669,8 @@ def coming_up_detail(session, business, enrolment_id, moment: Optional[datetime]
     keep = (lambda v: None) if withheld else (lambda v: v)
     return {"enrolment_id": str(e["id"]), "campaign_id": str(e["campaign_id"]), "step": int(e["next_step"]) + 1,
             "company": keep(p.get("company")), "role": keep(p.get("role")), "name": keep(p.get("name")),
-            "email": keep(p.get("email")), "details_withheld": bool(withheld)}
+            "email": keep(p.get("email")), "details_withheld": bool(withheld),
+            "withhold_at": deadline.isoformat() if never and deadline is not None else None}
 
 
 def _timeline(session, bid: str, shared: dict, replies: dict, inboxes: list, moment: datetime, local) -> list:
