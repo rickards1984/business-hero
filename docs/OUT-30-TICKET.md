@@ -114,7 +114,7 @@ Truthiness vs presence: `invalid` uses **key presence** for `authority_snapshot`
 - One log line per cleared card (card id, kind, age); no prospect data.
 - The enrolment is free again (no open card) and the next `send_next` can take it under all the existing checks.
 
-*In `send_next`:* any exception from the self-approve (not only `ActionRefused`) → if the card is still `proposed`, dismiss it (conditional, as above), release **this attempt's** pace token (the token it holds in hand, as today), and re-raise to the loop's existing error handling. A returned `failed` or `executing` result is left exactly as it is.
+*In `send_next`:* an `ActionRefused` from the self-approve keeps today's behaviour (dismiss the card, release this attempt's pace token, **return** `{"sent": None, "waiting": <reason>}`). **Any other `Exception`** is handled the same way (if the card is still `proposed`, dismiss it conditionally; release **this attempt's** token only if the pace record still holds it) and is then **re-raised** to the loop's existing error handling (Codex test review 1 asked for this to be explicit). A card the approve already moved to `executing`, `done` or `failed` is never dismissed. A returned `failed` or `executing` result is left exactly as it is.
 
 *Switching automatic sending off* (OUT-29 `revoke_business` and per-campaign revoke): after the switch commits, still-proposed `automatic` cards of this business become `automatic_stopped` by definition and are dismissed by the same `clear_stranded` call made immediately; Aria raises owner cards on her next run (OUT-29 A4, within today's room). No card changes authority in place.
 
@@ -206,7 +206,7 @@ A3/A4, counts and today
 24. Coming up: `plan()` equals `send_next`'s actual order loop by loop in the A4 cases; waiting reasons match the refusal `send_next` meets; no suppressed, opted-out, open-card or other-business prospect; names absent from the list, present on detail.
 25. Timeline lines each match a stored row; research shown only with `last_summary_at` today (crash-after-claim, stale summary and two-audience cases); another business's research or sends never appear.
 
-Part B, vitest (`cd frontend && npx --no-install vitest run`, part of `./check.sh`):
+Part B, vitest (`cd frontend/client && npx --no-install vitest run`, part of `./check.sh`). Part B is AMBER: these tests pin its contracts (the card's Approve rule, the owner-field formatter, the header and state words, the limit row and its ⓘ, the home lines). Rendered-screen coverage of B1 section order, B3 on each of the seven screens and B4's sections is written **with** the implementation and checked at Codex code review and in the 375/1280 px walkthrough:
 - `ApprovalCard` renders Approve only when `can_approve`; each non-owner kind shows its line and no button.
 - Owner screens render no UUID (`/[0-9a-f]{8}-[0-9a-f]{4}-/`) or ISO timestamp (`/\d{4}-\d\d-\d\dT/`) outside "Technical details", for Home, Prospects, Emails, Replies, Opt-outs, Settings and Campaign settings with fixture data.
 - Daily limits: the campaign row shows "Remove this campaign's limit" only when `binding = campaign`, with the live sentence (fixture numbers); the ⓘ opens on click/tap and closes again.
@@ -269,3 +269,16 @@ Part B, vitest (`cd frontend && npx --no-install vitest run`, part of `./check.s
 |---|---|
 | 1 limits change mid-run (warm-up step on first acceptance) | A2 fixture conditions exclude step-crossing records; separate transition case (warm-up 5, 4 sending days → 10 admitted, headroom 5 → 9 after the first send) in test 17 |
 | 2 B7 ungrounded numbers | B7: no new figures; only existing defined counts; trends and per-step rates deferred to a later ticket |
+
+### Codex test review 1: where each finding is answered
+
+| Finding | Answer |
+|---|---|
+| 1 P1 test 11 false pass | the sweep runs after `search_before_claim` returns (outside its error handling); the clock doesn't move; asserts the sweep dismissed, `prepare` was reached and refused, enrolment/usage/jobs/messages unchanged, own slot released |
+| 2 P1 limits fixtures (campaign cap 5; provider-count; global reserved check) | campaign set to 20 where the inbox must bind (boost, held/unknown, transition); `go()` counts this run's sends; a scoped provider checks this dispatch's durability (reserved = held before + 1). All 13 oracle numbers were confirmed reachable by driving today's admission alone (throwaway check, not committed) |
+| 3 P1 test 12 recursion; PG barrier | re-entry flag set before the competing sweep; on Postgres both sweepers must reach `dismiss` for the card (barrier inside `dismiss`) and `reached == 2` |
+| 4 P1 weak safety assertions | test 8 checks enrolment step, usage, job and later loops; tests 9–10 run the sender afterwards; new: another business's stranded card untouched; error after commit leaves `done`; a newer slot is never released; `run_due` itself clears (wiring); executing cards still guard; no-room revoke; full ledger in test 15 |
+| 5 P1 test 21 lock identity | holder pid captured; the cap change must be in `pg_blocking_pids` of that pid and its query must be the businesses `FOR UPDATE`; `finally` releases; new Postgres test: a dismiss during an in-flight approval waits and gets 409 |
+| 6 P2 owner_left, brittle home test, exception contract | the replacement owner approves; separate departed-owner refusal; the source-identifier test replaced by Aria's `get_outreach_dashboard` tool test plus the vitest home lines; A1 now states ActionRefused → returned, other Exception → re-raised |
+| Numbered gaps | added: entitlement → stopped (1); home approval count (2, vitest); malformed and populated-snapshot approvals (3); owner card → switch on → re-read (4); log age, no prospect data (6); post-DST midnight, two emails one person (22); Aria tool (23); address-only opt-out, plan vs actual sends at a campaign cap, 10 shown + overflow, no clock times (24); exact sent counts, warm-up step and replies today, research at UK midnight (25); admin, entitlement, first-batch review preserved (19–20); before-07:00 and required `not_registered` (18) |
+| Part B breadth | Part B is AMBER; contracts pinned now (plus the limit row's click storing 20 and the home approval count); rendered-screen coverage comes with the implementation and is checked at code review and the walkthrough (stated in Tests) |

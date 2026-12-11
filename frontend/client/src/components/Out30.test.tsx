@@ -145,16 +145,33 @@ describe('OUT-30 D1: the campaign limit in plain English (Mike, 11 Dec 2026)', (
 
   it('shows the button only when the campaign limit is the one holding sends back, and the ⓘ opens on tap', async () => {
     const { CampaignLimitRow } = await load('@/components/OutreachLimits');
-    const base = { campaignLimit: 5, inbox: 'ops@msccompany.co.uk', inboxHeadroom: 10, warmingUp: true, onRemove: () => {} };
+    const onRemove = vi.fn();
+    const base = { campaignLimit: 5, inbox: 'ops@msccompany.co.uk', inboxHeadroom: 10, warmingUp: true, onRemove };
     const { rerender } = render(<CampaignLimitRow {...base} binding="warmup" />);
     expect(screen.queryByRole('button', { name: "Remove this campaign's limit" })).toBeNull();
     rerender(<CampaignLimitRow {...base} binding="campaign" />);
     expect(screen.getByRole('button', { name: "Remove this campaign's limit" })).toBeTruthy();
+    expect(screen.getByText(/limited to 5 emails a day/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: "Remove this campaign's limit" }));
+    expect(onRemove).toHaveBeenCalledWith(20);          // "let the inbox decide" stores 20 (ticket A2)
     expect(screen.queryByText(/warm-up/i)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /what does this mean/i }));
     expect(screen.getByText(/warm-up/i)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /what does this mean/i }));
     expect(screen.queryByText(/warm-up/i)).toBeNull();
+  });
+});
+
+describe('OUT-30 A1 on the home: the approval count', () => {
+  it('counts only cards a person can approve; automatic ones are counted as being sent', async () => {
+    const { briefingLines } = await load('@/hooks/useDashboardData');
+    const d: any = { summary: { data: { automated: [] } }, calls: { data: null }, tasks: { data: [] },
+      actions: { data: [{ id: 'a', can_approve: true, kind: 'owner' }, { id: 'b', can_approve: false, kind: 'automatic' },
+        { id: 'c', can_approve: false, kind: 'automatic' }, { id: 'd', can_approve: false, kind: 'invalid' }] } };
+    const lines = briefingLines(d).join('\n');
+    expect(lines).toMatch(/1 draft is waiting for your approval/);
+    expect(lines).toMatch(/2 .*being sent automatically/);
+    expect(lines).not.toMatch(/4 drafts/);
   });
 });
 

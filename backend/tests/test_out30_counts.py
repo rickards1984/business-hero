@@ -87,6 +87,20 @@ def test_the_last_seven_uk_dates_across_the_clocks_going_back(h):
     assert counts(h, "week", moment)["emails_sent"] == 1
 
 
+def test_uk_midnight_after_the_clocks_go_back_is_utc_midnight(h):
+    moment = datetime(2026, 10, 28, 12, tzinfo=UTC)                  # GMT now
+    sent(h, at=datetime(2026, 10, 27, 23, 59, tzinfo=UTC))           # 23:59 UK on the 27th
+    sent(h, at=datetime(2026, 10, 28, 0, 1, tzinfo=UTC))             # 00:01 UK on the 28th
+    assert counts(h, "today", moment)["emails_sent"] == 1
+
+
+def test_two_emails_to_one_person_in_the_period_are_two_sent_one_contacted(h):
+    person = sent(h, at=NOW - timedelta(days=2))
+    sent(h, at=NOW - timedelta(hours=1), kind="follow_up", prospect=person)
+    week = counts(h, "week")
+    assert (week["emails_sent"], week["people_contacted"]) == (2, 1)
+
+
 def test_a_follow_up_in_the_period_is_sent_but_its_person_was_contacted_earlier(h):
     person = sent(h, at=NOW - timedelta(days=20))
     sent(h, at=NOW - timedelta(hours=1), kind="follow_up", prospect=person)
@@ -157,12 +171,17 @@ def test_every_screen_and_aria_give_the_same_numbers(h):
     assert home_summary.outreach_last_7_days(h.s, h.b, NOW) == week
 
 
-def test_the_home_line_reads_the_shared_count():
-    """Aria home said "In the last week I sent N ... automatically" from automatic actions alone."""
-    from pathlib import Path
-    hook = (Path(__file__).parents[2] / "frontend/client/src/hooks/useDashboardData.ts").read_text()
-    assert "kind === 'outreach_autopilot').length" not in hook
-    assert "outreach_last_7_days" in hook or "outreachWeek" in hook
+def test_arias_outreach_tool_reads_the_same_numbers(h, monkeypatch):
+    import assistant_tools
+    for _ in range(2):
+        sent(h, at=NOW - timedelta(days=1))
+    sent(h, at=NOW - timedelta(hours=1), kind="bespoke")
+    monkeypatch.setattr(dash, "_session_and_business", lambda business_id: (h.s, h.b))
+    monkeypatch.setattr(dash, "now", lambda: NOW)
+    out = assistant_tools.execute_tool("get_outreach_dashboard", {"period": "week"}, A)
+    week = counts(h, "week")
+    assert out["results"]["emails_sent"] == week["emails_sent"] == 2
+    assert out["results"]["contacted"] == week["people_contacted"] == 2
 
 
 # ------------------------------------------------ A4 Coming up: test 24 ---
@@ -212,6 +231,14 @@ def test_coming_up_stops_at_a_campaigns_limit_and_says_why(h):
     assert [p["when"] for p in from_first] == ["today"] + ["waiting"] * (len(from_first) - 1)
     assert all("campaign" in p["reason"] for p in from_first[1:])
     assert "tomorrow" in from_first[1]["reason"], "a daily limit waits for tomorrow's room"
+    today_planned = sum(p["when"] == "today" for p in planned)
+    from test_out30_limits import go
+    import pytest as _p
+    mp = _p.MonkeyPatch()
+    try:
+        assert go(h, mp)[0] == today_planned, "what the plan calls 'today' is what the sender actually sends"
+    finally:
+        mp.undo()
 
 
 def test_coming_up_shares_the_brands_day_between_inboxes(h):
@@ -243,8 +270,10 @@ def test_a_monthly_or_held_reason_never_promises_tomorrow(h):
 def test_coming_up_never_shows_a_name_an_address_or_anyone_it_cannot_send_to(h):
     on(h)
     made = recipients(h, 3)
-    h.s.execute(text("UPDATE outreach_prospects SET stage = 'suppressed' WHERE id = :p"), {"p": made[0]})
-    h.s.execute(text("UPDATE outreach_enrolments SET state = 'stopped' WHERE prospect_id = :p"), {"p": made[0]})
+    # An opt-out recorded by address only: the enrolment is still 'active' (ignoring suppression would show it).
+    address = h.s.execute(text("SELECT email FROM outreach_prospects WHERE id = :p"), {"p": made[0]}).scalar()
+    add(h.s, "suppressions", key_type="email", key_digest=h.m.suppression_digest(A, "email", address),
+        digest_version=1, reason="manual_opt_out", suppressed_at=STAMP)
     h.s.commit()
     aria_actions.propose(h.s, h.b, OWNER, "send_outreach",
                          {"campaign_id": CAMPAIGN, "enrolment_id": ENROLMENT, "step_id": STEP})
@@ -253,11 +282,31 @@ def test_coming_up_never_shows_a_name_an_address_or_anyone_it_cannot_send_to(h):
     assert EMAIL not in shown and '"name"' not in shown and '"email"' not in shown
     ids = {p["enrolment_id"] for p in planned}
     assert ENROLMENT not in ids, "an enrolment with an open card is not coming up again"
-    stopped = h.s.execute(text("SELECT id FROM outreach_enrolments WHERE prospect_id = :p"), {"p": made[0]}).scalar()
+    opted_out = h.s.execute(text("SELECT id FROM outreach_enrolments WHERE prospect_id = :p"), {"p": made[0]}).scalar()
     h.s.rollback()
-    assert stopped not in ids
+    assert opted_out not in ids
     assert not any(p["campaign_id"] == uid("foreign-campaign") for p in planned)
     assert {"company", "role", "step"} <= set(planned[0])
+
+
+def test_coming_up_shows_ten_then_counts_the_rest(h):
+    """D3: at most 10 shown; then "N more due today" and "N waiting for the next weekday"."""
+    on(h)
+    h.s.execute(text("UPDATE outreach_mailboxes SET warmup_stage = 10, sending_days = 6, daily_cap = 20"))
+    h.s.execute(text("UPDATE outreach_campaigns SET daily_cap = 20"))
+    h.s.commit()
+    recipients(h, 15)                                                 # 16 due, room 10
+    up = dash.today(h.s, h.b, NOW)["coming_up"]
+    assert len(up["items"]) == 10 and all(i["when"] == "today" for i in up["items"])
+    assert (up["more_today"], up["waiting"]) == (0, 6)
+    h.s.execute(text("UPDATE outreach_settings SET business_daily_cap = 20"))
+    h.s.execute(text("UPDATE outreach_mailboxes SET daily_cap = 12"))
+    h.s.execute(text("UPDATE outreach_mailboxes SET warmup_stage = 20, sending_days = 12, health_reviewed_at = :t"),
+                {"t": STAMP})
+    h.s.commit()
+    up = dash.today(h.s, h.b, NOW)["coming_up"]
+    assert (len(up["items"]), up["more_today"], up["waiting"]) == (10, 2, 4)
+    assert not any(":" in str(i.get("when")) for i in up["items"]), "no guessed clock times"
 
 
 def test_coming_up_is_empty_while_automatic_sending_is_off(h):
@@ -312,7 +361,34 @@ def test_todays_sends_in_the_timeline_match_the_shared_count(h):
         sent(h, at=NOW - timedelta(hours=1), automatic=True)
     sent(h, at=NOW - timedelta(hours=2))
     lines = [t for t in timeline(h) if t["kind"] == "sent"]
-    assert len(lines) == 1 and "3" in lines[0]["text"] and "2" in lines[0]["text"]
+    assert len(lines) == 1 and (lines[0]["count"], lines[0]["automatic"]) == (3, 2)
+    assert lines[0]["count"] == counts(h, "today")["emails_sent"]
+
+
+def test_a_warm_up_step_today_and_replies_received_today_appear(h):
+    d = doc(h)
+    d["outreach_warmup_log"] = {BOX: [{"to": 10, "at": (NOW - timedelta(hours=4)).isoformat()},
+                                      {"to": 5, "at": (NOW - timedelta(days=9)).isoformat()}]}
+    h.s.execute(text("UPDATE business_settings SET settings = :s WHERE business_id = :b"), {"s": json.dumps(d), "b": A})
+    h.s.commit()
+    person = sent(h, at=NOW - timedelta(days=2))
+    add(h.s, "replies", prospect_id=person, category="interested", resolution="pending",
+        received_at=(NOW - timedelta(hours=2)).isoformat())
+    add(h.s, "replies", prospect_id=person, category="interested", resolution="pending",
+        received_at=(NOW - timedelta(days=1)).isoformat())
+    h.s.commit()
+    lines = timeline(h)
+    steps = [t for t in lines if t["kind"] == "warmup"]
+    assert len(steps) == 1 and "10" in steps[0]["text"], "only today's step"
+    replies = [t for t in lines if t["kind"] == "replies"]
+    assert len(replies) == 1 and replies[0]["count"] == 1, "only today's reply"
+
+
+def test_research_at_uk_midnight_belongs_to_the_right_day(h):
+    research(h, last_run="2026-10-23", summary="Late run.",
+             last_summary_at=datetime(2026, 10, 22, 22, 59, tzinfo=UTC).isoformat())   # 23:59 UK on the 22nd
+    assert [t["text"] for t in timeline(h) if t["kind"] == "research"] != []
+    assert all("Late run." not in t["text"] for t in timeline(h) if t["kind"] == "research")
 
 
 def test_another_businesss_research_and_sends_never_appear(h):

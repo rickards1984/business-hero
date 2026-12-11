@@ -78,11 +78,13 @@ def test_a_limit_change_waits_for_an_admission_in_flight_then_the_next_one_sees_
 
     holding, release = threading.Event(), threading.Event()
     original = pg.m.prepare_claim
+    holder = {}
 
     def paused(session, business, **kwargs):
         out = original(session, business, **kwargs)     # locks taken, transaction still open
+        holder["pid"] = session.execute(text("SELECT pg_backend_pid()")).scalar()
         holding.set()
-        assert release.wait(10)
+        assert release.wait(15)
         return out
     monkeypatch.setattr(pg.m, "prepare_claim", paused)
     results = {}
@@ -95,22 +97,76 @@ def test_a_limit_change_waits_for_an_admission_in_flight_then_the_next_one_sees_
         with Session(pg.engine) as s:
             results["cap"] = outreach_manage.campaign_cap(s, pg.b, OWNER, CAMPAIGN, {"daily_cap": 1})
 
-    t1 = threading.Thread(target=approve)
-    t1.start()
-    assert holding.wait(10)
-    t2 = threading.Thread(target=change_cap)
-    t2.start()
-    wait_for(lambda: waiting_on_a_lock(pg.engine, "FOR UPDATE") >= 1, "the cap change to wait on the claim's lock")
-    assert t2.is_alive() and "cap" not in results
-    release.set()
-    t1.join(10)
-    t2.join(10)
-    monkeypatch.setattr(pg.m, "prepare_claim", original)
+    t1, t2 = threading.Thread(target=approve), threading.Thread(target=change_cap)
+    try:
+        t1.start()
+        assert holding.wait(10)
+        t2.start()
+
+        def blocked_on_the_business_row():
+            with pg.engine.connect() as c:
+                return c.execute(text(
+                    "SELECT query FROM pg_stat_activity WHERE datname = current_database() "
+                    "AND :p = ANY(pg_blocking_pids(pid))"), {"p": holder["pid"]}).scalars().all()
+        wait_for(lambda: blocked_on_the_business_row(), "the cap change to be blocked by the claim's transaction")
+        waiting = " ".join(blocked_on_the_business_row()).lower()
+        assert "businesses" in waiting and "for update" in waiting, \
+            f"the cap change must wait on the business row lock admission holds, not another lock: {waiting!r}"
+        assert t2.is_alive() and "cap" not in results
+    finally:
+        release.set()
+        t1.join(15)
+        t2.join(15)
+        monkeypatch.setattr(pg.m, "prepare_claim", original)
     assert results["approve"]["status"] == "done" and results["cap"]["daily_cap"] == 1
     with Session(pg.engine) as s:
         with pytest.raises(pg.a.ActionRefused) as exc:
             pg.a.approve(s, pg.b, second["id"], OWNER, version=second["version"])
     assert "this campaign's limit" in exc.value.detail and len(pg.p.sends) == 1
+
+
+def test_a_dismiss_during_an_approval_in_flight_waits_and_loses(pg, monkeypatch):
+    """What clearing relies on (tests 9-11 on Postgres): the conditional dismiss waits for an approval
+    that holds the card, then finds it no longer proposed (409). One send; the card is done."""
+    first = _propose(pg)
+    holding, release = threading.Event(), threading.Event()
+    original = pg.m.prepare_claim
+    holder, results = {}, {}
+
+    def paused(session, business, **kwargs):
+        out = original(session, business, **kwargs)
+        holder["pid"] = session.execute(text("SELECT pg_backend_pid()")).scalar()
+        holding.set()
+        assert release.wait(15)
+        return out
+    monkeypatch.setattr(pg.m, "prepare_claim", paused)
+
+    def approve():
+        with Session(pg.engine) as s:
+            results["approve"] = pg.a.approve(s, pg.b, first["id"], OWNER, version=first["version"])
+
+    def dismiss():
+        with Session(pg.engine) as s:
+            try:
+                pg.a.dismiss(s, pg.b, first["id"])
+                results["dismiss"] = "won"
+            except pg.a.ActionRefused as exc:
+                results["dismiss"] = exc.status_code
+    t1, t2 = threading.Thread(target=approve), threading.Thread(target=dismiss)
+    try:
+        t1.start()
+        assert holding.wait(10)
+        t2.start()
+        time.sleep(0.5)
+    finally:
+        release.set()
+        t1.join(15)
+        t2.join(15)
+        monkeypatch.setattr(pg.m, "prepare_claim", original)
+    assert results["approve"]["status"] == "done" and len(pg.p.sends) == 1
+    assert results["dismiss"] == 409
+    with pg.engine.connect() as c:
+        assert c.execute(text("SELECT status FROM aria_actions WHERE id = :i"), {"i": first["id"]}).scalar() == "done"
 
 
 def test_two_sweepers_at_once_on_postgres_clear_each_card_once(pg, monkeypatch):
@@ -128,13 +184,21 @@ def test_two_sweepers_at_once_on_postgres_clear_each_card_once(pg, monkeypatch):
                   {"b": pg.b.id, "p": json.dumps({"campaign_id": CAMPAIGN, "automation": "outreach_autopilot",
                                                   "raised_by": "forged"}),
                    "x": NOW + timedelta(days=3), "t": NOW - timedelta(minutes=20)})
+    from services import aria_actions
     gate = threading.Barrier(2)
+    real_dismiss = aria_actions.dismiss
+    reached = []
+
+    def both_selected_first(session, business, action_id):
+        reached.append(action_id)
+        gate.wait(10)                    # both sweepers chose this card before either dismisses it
+        return real_dismiss(session, business, action_id)
+    monkeypatch.setattr(aria_actions, "dismiss", both_selected_first)
     cleared, errors = [], []
 
     def sweep():
         try:
             with Session(pg.engine) as s:
-                gate.wait(10)
                 cleared.extend(autopilot.clear_stranded(s, pg.b, NOW))
         except Exception as exc:  # noqa: BLE001 - any error is the failure
             errors.append(exc)
@@ -142,6 +206,7 @@ def test_two_sweepers_at_once_on_postgres_clear_each_card_once(pg, monkeypatch):
     [t.start() for t in threads]
     [t.join(10) for t in threads]
     assert errors == [] and len(cleared) == 1
+    assert len(reached) == 2, "both sweepers really competed for the card (the losing 409 path ran)"
     with pg.engine.connect() as c:
         assert c.execute(text("SELECT status FROM aria_actions WHERE business_id = :b"), {"b": pg.b.id}).scalar() \
             == "dismissed"

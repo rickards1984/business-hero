@@ -82,9 +82,34 @@ def brand_cap(h, n):
     h.s.commit()
 
 
+def scoped_provider(h, monkeypatch):
+    """The OUT-6 fake checks that exactly one usage event is reserved in the WHOLE database before
+    it sends; fixtures here already hold reserved emails. Same durability checks, scoped to this
+    dispatch: one card executing, one job claimed, reserved events = those held before + 1."""
+    from sqlmodel import Session as S
+    from test_outreach_send import STAMP as accepted_at
+    fake = h.p
+    with S(h.engine) as s:
+        base = s.execute(text("SELECT count(*) FROM outreach_usage_events WHERE state = 'reserved'")).scalar()
+
+    def send_outreach(*, account, **message):
+        with S(fake.engine) as s:
+            assert s.execute(text("SELECT count(*) FROM aria_actions WHERE status='executing'")).scalar() == 1
+            assert s.execute(text("SELECT count(*) FROM outreach_dispatch_jobs WHERE status='claimed'")).scalar() == 1
+            assert s.execute(text("SELECT count(*) FROM outreach_usage_events WHERE state='reserved'")).scalar() \
+                == base + 1
+        fake.sends.append((str(account.id), message))
+        return dict(outcome="accepted", mailbox_id=str(account.id), provider=account.provider,
+                    provider_message_id=f"accepted-{len(fake.sends)}", provider_thread_id="thread",
+                    rfc_message_id=message["rfc_message_id"], accepted_at=accepted_at, error_code=None)
+    monkeypatch.setattr(fake, "send_outreach", send_outreach)
+
+
 def go(h, monkeypatch, *, campaign=None, start=NOW):
-    """Drive real sends until nothing more goes. Returns (sent, last refusal, clock)."""
+    """Drive real sends until nothing more goes. Returns (sent in THIS run, last refusal, clock)."""
     at = clock(h, monkeypatch, start=start)
+    scoped_provider(h, monkeypatch)
+    already = len(h.p.sends)
     sent, waiting = 0, None
     for _ in range(80):
         if campaign:
@@ -96,7 +121,7 @@ def go(h, monkeypatch, *, campaign=None, start=NOW):
             break
         sent += 1
         at[0] = at[0] + GAP
-    assert len(h.p.sends) == sent
+    assert len(h.p.sends) - already == sent
     return sent, waiting, at
 
 
@@ -154,6 +179,7 @@ def test_a_boosted_inbox_sends_thirty(h, monkeypatch):
     d["outreach_boost"] = {BOX: {"level": 30, "at": STAMP}}
     h.s.execute(text("UPDATE business_settings SET settings = :s WHERE business_id = :b"), {"s": json.dumps(d), "b": A})
     h.s.commit()
+    campaign_cap(h, CAMPAIGN, 20)                # the seed's campaign limit is 5; let the inbox decide
     recipients(h, 40)
     box = of(limits().today(h.s, h.b, NOW), "inboxes", "mailbox_id", BOX)
     assert (box["cold_limit"], box["headroom"], box["binding"]) == (30, 30, "boost")
@@ -220,6 +246,7 @@ def test_a_brands_eight_shared_by_two_inboxes_of_ten_sends_eight(h, monkeypatch)
 def test_held_and_unknown_emails_today_reduce_every_level(h, monkeypatch):
     on(h)
     inbox(h)                                   # warm-up 10
+    campaign_cap(h, CAMPAIGN, 20)
     recipients(h, 20)
     sent_today(h, 2, BRAND, states=("reserved", "unknown"))      # on DEFAULT, same brand
     for state in ("reserved", "unknown"):
@@ -232,7 +259,14 @@ def test_held_and_unknown_emails_today_reduce_every_level(h, monkeypatch):
     assert of(today, "brands", "brand_id", BRAND)["daily_used"] == 4
     assert of(today, "inboxes", "mailbox_id", BOX)["cold_used"] == 2
     assert of(today, "campaigns", "campaign_id", CAMPAIGN)["used"] == 2
-    assert of(today, "inboxes", "mailbox_id", BOX)["headroom"] == 8           # min(10 - 2, 20 - 4)
+    assert of(today, "campaigns", "campaign_id", CAMPAIGN)["headroom"] == 8  # min(20 - 2, inbox 8)
+    box = of(today, "inboxes", "mailbox_id", BOX)
+    assert box["headroom"] == 8                                               # min(10 - 2, 30 - 2, 20 - 4)
+    assert box["all_used"] == 2, "held and unknown count against the safety ceiling too"
+    h.s.execute(text("INSERT INTO outreach_daily_usage (id, business_id, scope_type, scope_id, local_date, "
+                     "reserved, accepted, unknown) VALUES (:i, :b, 'mailbox', :m, '2026-10-23', 1, 0, 1)"),
+                {"i": str(__import__("uuid").uuid4()), "b": A, "m": BOX})
+    h.s.commit()
     assert go(h, monkeypatch)[0] == 8
 
 
@@ -282,12 +316,15 @@ def test_the_first_email_of_a_fifth_sending_day_steps_the_inbox_to_ten(h, monkey
     The first acceptance makes it a 5th sending day, so the inbox moves to 10 and 10 go."""
     on(h)
     inbox(h, stage=5, days=4)
+    campaign_cap(h, CAMPAIGN, 20)
     recipients(h, 20)
     box = of(limits().today(h.s, h.b, NOW), "inboxes", "mailbox_id", BOX)
     assert box["headroom"] == 5 and "10" in json.dumps(box["next_step"])
     at = clock(h, monkeypatch)
+    scoped_provider(h, monkeypatch)
     assert autopilot.send_next(h.s, h.b, CAMPAIGN, rng=lambda: 0.0)["sent"]
-    assert of(limits().today(h.s, h.b, at[0]), "inboxes", "mailbox_id", BOX)["headroom"] == 9
+    after_first = of(limits().today(h.s, h.b, at[0]), "inboxes", "mailbox_id", BOX)
+    assert (after_first["cold_limit"], after_first["headroom"]) == (10, 9)
     sent, _, _ = go(h, monkeypatch, campaign=CAMPAIGN, start=NOW + GAP)
     assert 1 + sent == 10
 
@@ -299,6 +336,8 @@ def test_the_first_email_of_a_fifth_sending_day_steps_the_inbox_to_ten(h, monkey
     ("outside_hours", None, NOW.replace(hour=17, minute=30)),          # 18:30 UK (BST)
     ("weekend", None, NOW + timedelta(days=1)),                        # Saturday
     ("check_not_run", "UPDATE outreach_mailboxes SET health_checked_at = '2026-10-22T06:00:00+00:00'", NOW),
+    ("check_not_run", "UPDATE outreach_mailboxes SET health_checked_at = '2026-10-22T06:00:00+00:00'",
+     NOW.replace(hour=5, minute=30)),                                  # 06:30 UK: today's check runs from 07:00
     ("check_failed", "UPDATE outreach_mailboxes SET health_status = 'fail'", NOW),
 ])
 def test_when_nothing_can_go_headroom_is_zero_and_the_state_says_why(h, monkeypatch, state, change, moment):
@@ -313,11 +352,14 @@ def test_when_nothing_can_go_headroom_is_zero_and_the_state_says_why(h, monkeypa
     assert go(h, monkeypatch, start=moment)[0] == 0
 
 
-def test_an_inbox_not_set_up_for_outreach_is_reported_as_such(h):
+def test_a_campaign_inbox_not_set_up_for_outreach_is_reported_as_such(h, monkeypatch):
+    """A campaign points at DEFAULT, which has no outreach_mailboxes row: it is listed, not hidden."""
     on(h)
+    second_campaign(h, mailbox=DEFAULT, due=3, stop_seeded=True)
     today = limits().today(h.s, h.b, NOW)
-    other = [b for b in today["inboxes"] if str(b["mailbox_id"]) == DEFAULT]
-    assert other == [] or (other[0]["state"], other[0]["headroom"]) == ("not_registered", 0)
+    other = of(today, "inboxes", "mailbox_id", DEFAULT)
+    assert (other["state"], other["headroom"]) == ("not_registered", 0)
+    assert go(h, monkeypatch)[0] == 0
 
 
 def test_headroom_is_never_negative(h):
@@ -332,7 +374,9 @@ def test_headroom_is_never_negative(h):
     today = limits().today(h.s, h.b, NOW)
     assert of(today, "inboxes", "mailbox_id", BOX)["headroom"] == 0
     assert of(today, "campaigns", "campaign_id", CAMPAIGN)["headroom"] == 0
-    assert all(b["allowance_left"] >= 0 for b in today["brands"])
+    for b in today["brands"]:
+        assert min(b["daily_left"], b["month_left"], b["allowance_left"]) >= 0
+    assert of(today, "brands", "brand_id", BRAND)["daily_left"] == 13      # 20 - 7
 
 
 def test_another_businesss_inboxes_and_campaigns_never_appear(h):
@@ -351,8 +395,8 @@ def manage():
 
 
 def snapshot(h, campaign=CAMPAIGN):
-    row = dict(h.s.execute(text("SELECT status, version, sequence_version, daily_cap FROM outreach_campaigns "
-                                "WHERE id = :c"), {"c": campaign}).mappings().one())
+    row = dict(h.s.execute(text("SELECT * FROM outreach_campaigns WHERE id = :c"), {"c": campaign}).mappings().one())
+    row.pop("updated_at", None)
     steps = [tuple(r) for r in h.s.execute(text("SELECT id, approved_by, approved_at, template_hash FROM "
                                                 "outreach_sequence_steps WHERE campaign_id = :c ORDER BY id"),
                                            {"c": campaign})]
@@ -370,9 +414,15 @@ def test_removing_a_campaigns_limit_changes_the_limit_and_nothing_else(h, monkey
     aria_actions.propose(h.s, h.b, OWNER, "send_outreach",
                          {"campaign_id": CAMPAIGN, "enrolment_id": ENROLMENT, "step_id": STEP})
     row, steps, cards, settings = snapshot(h)
+    review = str(__import__("uuid").uuid4())
+    h.s.execute(text("UPDATE outreach_campaigns SET first_batch_review_id = :r WHERE id = :c"),
+                {"r": review, "c": CAMPAIGN})
+    h.s.commit()
+    row, steps, cards, settings = snapshot(h)
     out = manage().campaign_cap(h.s, h.b, OWNER, CAMPAIGN, {"daily_cap": 20})
     assert out["daily_cap"] == 20
     row2, steps2, cards2, settings2 = snapshot(h)
+    assert row2["first_batch_review_id"] == review
     assert row2 == dict(row, daily_cap=20), "no pause, no version bump"
     assert (steps2, cards2, settings2) == (steps, cards, settings), "wording, approvals, cards and grants untouched"
     assert go(h, monkeypatch, campaign=CAMPAIGN)[0] == 10 - 0, "the inbox decides now"
@@ -389,11 +439,16 @@ def test_lowering_a_campaigns_limit_binds_at_the_new_number(h, monkeypatch):
     assert go(h, monkeypatch, campaign=CAMPAIGN)[0] == 3
 
 
-@pytest.mark.parametrize("who, status", [("staff", 403), ("former_owner", 403)])
+@pytest.mark.parametrize("who, status", [("staff", 403), ("admin", 403), ("former_owner", 403)])
 def test_only_the_active_owner_changes_a_campaigns_limit(h, who, status):
     on(h)
     campaign_cap(h, CAMPAIGN, 5)
     user = STAFF
+    if who == "admin":
+        user = str(__import__("uuid").uuid4())
+        h.s.execute(text("INSERT INTO business_members (business_id, user_id, role, is_active) VALUES "
+                         "(:b, :u, 'admin', 1)"), {"b": A, "u": user})
+        h.s.commit()
     if who == "former_owner":
         user = OWNER
         h.s.execute(text("UPDATE business_members SET is_active = 0 WHERE user_id = :u"), {"u": OWNER})
@@ -401,6 +456,19 @@ def test_only_the_active_owner_changes_a_campaigns_limit(h, who, status):
     with pytest.raises(Exception) as exc:
         manage().campaign_cap(h.s, h.b, user, CAMPAIGN, {"daily_cap": 20})
     assert getattr(exc.value, "status_code", None) == status
+    assert snapshot(h)[0]["daily_cap"] == 5
+
+
+def test_a_business_without_outreach_cannot_change_a_limit(h):
+    on(h)
+    campaign_cap(h, CAMPAIGN, 5)
+    h.s.execute(text("UPDATE businesses SET plan_tier = 'starter', subscription_status = 'canceled' WHERE id = :b"),
+                {"b": A})
+    h.s.commit()
+    h.b.plan_tier, h.b.subscription_status = "starter", "canceled"
+    with pytest.raises(Exception) as exc:
+        manage().campaign_cap(h.s, h.b, OWNER, CAMPAIGN, {"daily_cap": 20})
+    assert getattr(exc.value, "status_code", None) in (402, 403)
     assert snapshot(h)[0]["daily_cap"] == 5
 
 
