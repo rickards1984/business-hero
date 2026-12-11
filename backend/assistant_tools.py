@@ -3067,6 +3067,7 @@ def _list_aria_actions(engine, business_id: str, args: dict) -> dict:
     """NS-B10 (Codex review 1, finding 7): what happened to Aria's approval
     cards, from the record — this business only, newest first."""
     import json as _json
+    from sqlmodel import Session as _Session
     limit = max(1, min(int(args.get("limit") or 20), 50))
     from services import aria_actions as _aria_actions
     with engine.connect() as conn:
@@ -3080,15 +3081,31 @@ def _list_aria_actions(engine, business_id: str, args: dict) -> dict:
         "done": "done", "failed": "not done", "dismissed": "dismissed by the owner",
         "expired": "expired without approval",
     }
+    from services import outreach_autopilot as _autopilot
+    kind_meaning = {
+        "automatic": "being sent automatically by Aria under the standing permission",
+        "automatic_stopped": "automatic sending was switched off; Aria will clear it",
+        "invalid": "can't be sent; Aria will clear it",
+    }
+    kinds = {}
+    with _Session(engine) as _s:
+        from types import SimpleNamespace
+        _business = SimpleNamespace(id=str(business_id))   # the grant check reads only the id
+        for _row in rows:
+            _p = _json.loads(_row[2]) if isinstance(_row[2], str) else (_row[2] or {})
+            if _row[0] == "send_outreach" and _row[1] == "proposed" and _business is not None:
+                kinds[id(_row)] = _autopilot.kind_of(_s, _business, _p, kinds.setdefault("cache", {}))
     actions = []
-    for action_type, status, payload, error, created_at, executed_at, expires_at in rows:
+    for row in rows:
+        action_type, status, payload, error, created_at, executed_at, expires_at = row
         # An untouched card past its expiry is still stored as `proposed`,
         # but it can no longer be approved (review 2, finding 4).
         if status == "proposed" and _aria_actions._is_expired(expires_at):
             status = "expired"
         p = _json.loads(payload) if isinstance(payload, str) else (payload or {})
+        said = kind_meaning.get(kinds.get(id(row))) if status == "proposed" else None
         actions.append({
-            "action_type": action_type, "status": status, "meaning": meaning.get(status, status),
+            "action_type": action_type, "status": status, "meaning": said or meaning.get(status, status),
             "to": p.get("to"), "subject": p.get("subject"), "title": p.get("title"),
             "invoice_number": p.get("invoice_number"), "start": p.get("start"),
             "error": error,

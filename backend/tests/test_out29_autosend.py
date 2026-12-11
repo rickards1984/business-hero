@@ -425,8 +425,9 @@ def sent_on_box(h, n, *, mailbox=BOX, states=("committed",)):
                 name="Other", target_rules="{}", target_hash="other", sequence_version=1, version=1,
                 status="ready", timezone="Europe/London", daily_cap=20)
     for i in range(n):
+        # OUT-30 D2: "sent" means the provider accepted it, so the fixture records when and that it was live.
         message = add(h.s, "messages", campaign_id=other, mailbox_id=mailbox, direction="outbound",
-                      state="accepted", kind="initial")
+                      state="accepted", kind="initial", origin="live", accepted_at=STAMP)
         add(h.s, "usage_events", operation_key=f"today:{other}:{i}", kind="outreach_emails_sent", quantity=1,
             state=states[i % len(states)], mailbox_id=mailbox, local_send_date="2026-10-23", message_id=message,
             period_start=STAMP, period_end=STAMP)

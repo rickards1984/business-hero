@@ -1140,7 +1140,7 @@ interface HunterState { connected: boolean; status: string; last4: string | null
   pools: { credit?: HunterPool; search?: HunterPool; verification?: HunterPool; model?: string; reset_date?: string | null };
   blocked: Record<string, string>; brands: Record<string, HunterBrandState> }
 
-function HunterPanel({ businessId }: { businessId: string }) {
+export function HunterPanel({ businessId }: { businessId: string }) {
   const assistantName = useAssistantName();
   const client = useQueryClient();
   const api = useCall(businessId);
@@ -1232,7 +1232,7 @@ function HunterBrandRow({ businessId, brandId, brand, onChange }: { businessId: 
   );
 }
 
-export function ResearchPanel({ businessId }: { businessId: string }) {
+export function ResearchPanel({ businessId, withHunter = true }: { businessId: string; withHunter?: boolean }) {
   const assistantName = useAssistantName();
   const research = useResearchStatus(businessId);
   const data = research.data;
@@ -1242,14 +1242,13 @@ export function ResearchPanel({ businessId }: { businessId: string }) {
       <Stack spacing={1.5}>
         <Typography variant="h6">Research</Typography>
         <Typography variant="body2">
-          Each weekday morning {assistantName} looks for as many new contacts as each brand's inbox can email that day (up to
-          {data.daily_target_per_brand}, mostly named decision-makers), and checks every one before it's kept: the email is on their website, the
+          Each weekday morning {assistantName} looks for as many new contacts as each brand's inbox can email that day (up to {data.daily_target_per_brand}, mostly named decision-makers), and checks every one before it's kept: the email is on their website, the
           domain receives mail, the company is registered at Companies House, and they haven't been contacted or opted out.
         </Typography>
         {data.summary && <Alert severity="info" icon={false}><strong>Latest:</strong> {data.summary}</Alert>}
         {data.brands.length === 0 && <Typography variant="body2">Add a brand in setup to start research.</Typography>}
         {data.brands.map(b => <BrandResearchCard key={b.brand_id} businessId={businessId} brand={b} minCap={data.min_cap_pence} />)}
-        <HunterPanel businessId={businessId} />
+        {withHunter && <HunterPanel businessId={businessId} />}
         <OutreachBudget businessId={businessId} />
       </Stack>
     </Paper>

@@ -21,6 +21,8 @@ export interface HomeSummary {
   synced: { email: string | null; accounting: string | null };
   automated?: Array<{ kind: string; invoice_number?: string; invoice_count?: number; customer_name?: string; stage?: number; sent_at?: string; to?: string; subject?: string }>;
   replies?: ChaseReply[];  // AUTO-2: replies to chases awaiting the owner
+  /** OUT-30 A3: the one shared count of outreach, last 7 days (null when unavailable). */
+  outreach?: { emails_sent: number; automatic: number; people_contacted: number; replies_you_sent: number } | null;
 }
 
 export interface HomeTask {
@@ -136,9 +138,16 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
  */
 export function briefingLines(d: Dashboard): string[] {
   const lines: string[] = [];
-  const cards = d.actions.data?.length ?? 0;
+  // OUT-30 A1: only a card a person can approve is "waiting for your approval";
+  // the ones Aria is sending by herself are counted as that; cleared ones nowhere.
+  const all = d.actions.data ?? [];
+  const cards = all.filter(a => a.can_approve !== false && (!a.kind || a.kind === 'owner')).length;
+  const sending = all.filter(a => a.kind === 'automatic').length;
   if (cards > 0) {
     lines.push(`${plural(cards, 'draft is', 'drafts are')} waiting for your approval below.`);
+  }
+  if (sending > 0) {
+    lines.push(`${plural(sending, 'email is', 'emails are')} being sent automatically.`);
   }
   const inv = d.summary.data?.invoices;
   if (inv && inv.overdue_count > 0) {
@@ -151,9 +160,12 @@ export function briefingLines(d: Dashboard): string[] {
     // AUTO-3: one email can cover several invoices; count the invoices.
     const chased = auto.filter(a => a.kind !== 'outreach_autopilot').reduce((n, a) => n + (a.invoice_count ?? 1), 0);
     if (chased > 0) lines.push(`In the last week I chased ${plural(chased, 'invoice', 'invoices')} for you on autopilot.`);
-    // OUT-11: outreach Aria sent under the owner's permission.
-    const outreach = auto.filter(a => a.kind === 'outreach_autopilot').length;
-    if (outreach > 0) lines.push(`In the last week I sent ${plural(outreach, 'outreach email', 'outreach emails')} for you automatically.`);
+  }
+  // OUT-30 A3: outreach is counted once, by the server, the same everywhere.
+  const outreach = d.summary.data?.outreach;
+  if (outreach && outreach.emails_sent > 0) {
+    lines.push(`In the last week I sent ${plural(outreach.emails_sent, 'outreach email', 'outreach emails')}`
+      + (outreach.automatic > 0 ? `, ${outreach.automatic} of them automatically.` : '.'));
   }
   const replies = d.summary.data?.replies ?? [];
   // Codex AUTO-2 review 1: count the customers, not their emails.

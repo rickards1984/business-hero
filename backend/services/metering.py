@@ -855,6 +855,48 @@ def _inbox_name(session, bid, mailbox_id) -> str:
     return str(address) if address else 'This inbox'
 
 
+_LIVE_EVENT = "u.state IN ('reserved','committed','unknown') "
+_JOIN_MESSAGE = ("FROM outreach_usage_events u JOIN outreach_messages m "
+                 "ON m.business_id=u.business_id AND m.id=u.message_id ")
+_JOIN_CAMPAIGN = "JOIN outreach_campaigns c ON c.business_id=m.business_id AND c.id=m.campaign_id "
+COLD = "AND (m.kind IS NULL OR m.kind <> 'bespoke') "   # anything not known to be a reply is cold
+
+
+def brand_limits(settings, brand_boost, day) -> tuple:
+    """A brand's daily limit of new emails and its month's allowance (that
+    limit times the UK month's weekdays), as admission reads them (OUT-18)."""
+    from services.outreach_boost import follow
+    daily_limit = follow(min(20, settings['business_daily_cap']), brand_boost)
+    return daily_limit, daily_limit * month_bounds(day)[2]
+
+
+def cold_counts(session, bid, *, brand_id=None, campaign_id=None, mailbox_id=None, local, cold=COLD) -> dict:
+    """This UK day's and month's held and sent COLD emails (reserved, committed
+    or unknown), for a campaign, a brand and an inbox: the one place admission
+    and the owner's limits screen both read them (OUT-30 A2)."""
+    day = local.date().isoformat()
+    first, following, _ = month_bounds(local.date())
+    one = lambda sql, **p: session.execute(text(sql), {'b': bid, **p}).scalar()   # noqa: E731
+    out = {}
+    if brand_id is not None:
+        out['brand_day'] = one("SELECT count(*) " + _JOIN_MESSAGE + _JOIN_CAMPAIGN +
+                               "WHERE u.business_id=:b AND c.brand_id=:br AND u.local_send_date=:d AND " + _LIVE_EVENT + cold,
+                               br=str(brand_id), d=day)
+        out['brand_month'] = one("SELECT count(*) " + _JOIN_MESSAGE + _JOIN_CAMPAIGN +
+                                 "WHERE u.business_id=:b AND c.brand_id=:br AND u.local_send_date>=:first "
+                                 "AND u.local_send_date<:following AND " + _LIVE_EVENT + cold,
+                                 br=str(brand_id), first=first.isoformat(), following=following.isoformat())
+    if campaign_id is not None:
+        out['campaign'] = one("SELECT count(*) " + _JOIN_MESSAGE +
+                              "WHERE u.business_id=:b AND m.campaign_id=:c AND u.local_send_date=:d AND " + _LIVE_EVENT + cold,
+                              c=campaign_id, d=day)
+    if mailbox_id is not None:
+        out['inbox'] = one("SELECT count(*) " + _JOIN_MESSAGE +
+                           "WHERE u.business_id=:b AND u.mailbox_id=:mb AND u.local_send_date=:d AND " + _LIVE_EVENT + cold,
+                           mb=str(mailbox_id), d=day)
+    return {k: int(v or 0) for k, v in out.items()}
+
+
 def _cold_limits(session, bid, campaign, settings, mailbox_id, cap, local, cold, boost=20, brand_boost=20,
                  inbox=None):
     """The limits on cold emails (initial and follow-ups), each counted from
@@ -863,52 +905,33 @@ def _cold_limits(session, bid, campaign, settings, mailbox_id, cap, local, cold,
     owner set lower still binds."""
     from services.outreach_send import require
     from services.outreach_boost import follow
-    # Campaign cap also includes every held/accepted message for this UK day.
-    count = session.execute(text(
-        "SELECT count(*) FROM outreach_usage_events u JOIN outreach_messages m ON m.business_id=u.business_id AND m.id=u.message_id "
-        "WHERE u.business_id=:b AND m.campaign_id=:c AND u.local_send_date=:d AND u.state IN ('reserved','committed','unknown') " + cold),
-        {'b': bid, 'c': campaign['id'], 'd': local.date().isoformat()}).scalar()
+    used = cold_counts(session, bid, brand_id=campaign['brand_id'], campaign_id=campaign['id'],
+                       mailbox_id=mailbox_id, local=local, cold=cold)
     campaign_limit = follow(campaign['daily_cap'], boost)
-    require(count < campaign_limit,
+    require(used['campaign'] < campaign_limit,
             f"This campaign has sent today's {campaign_limit} (this campaign's limit). It goes again tomorrow.")
     # OUT-18 (Mike, Option A): the daily limit of new emails is PER BRAND —
     # 20, or the owner's lower business_daily_cap — counted like the campaign
     # cap from this UK day's held and sent emails, under the business lock.
-    brand_count = session.execute(text(
-        "SELECT count(*) FROM outreach_usage_events u JOIN outreach_messages m ON m.business_id=u.business_id AND m.id=u.message_id "
-        "JOIN outreach_campaigns c ON c.business_id=m.business_id AND c.id=m.campaign_id "
-        "WHERE u.business_id=:b AND c.brand_id=:br AND u.local_send_date=:d AND u.state IN ('reserved','committed','unknown') " + cold),
-        {'b': bid, 'br': str(campaign['brand_id']), 'd': local.date().isoformat()}).scalar()
     # The brand's limit follows the highest boost among its sending inboxes:
     # one policy with research (outreach_boost.brand_level).
-    daily_limit = follow(min(20, settings['business_daily_cap']), brand_boost)
-    require(brand_count < daily_limit,
+    daily_limit, month_limit = brand_limits(settings, brand_boost, local.date())
+    require(used['brand_day'] < daily_limit,
             f"This brand has sent today's {daily_limit} (the brand's daily limit). It goes again tomorrow.")
     # The monthly allowance is per brand too (Mike, 25 Oct 2026): the daily
     # limit times this UK month's weekdays, so no brand runs out mid-campaign.
     # The business-wide sent/held meters are still kept for reporting.
-    first, following, weekdays = month_bounds(local.date())
-    month_count = session.execute(text(
-        "SELECT count(*) FROM outreach_usage_events u JOIN outreach_messages m ON m.business_id=u.business_id AND m.id=u.message_id "
-        "JOIN outreach_campaigns c ON c.business_id=m.business_id AND c.id=m.campaign_id "
-        "WHERE u.business_id=:b AND c.brand_id=:br AND u.local_send_date>=:first AND u.local_send_date<:following "
-        "AND u.state IN ('reserved','committed','unknown') " + cold),
-        {'b': bid, 'br': str(campaign['brand_id']), 'first': first.isoformat(), 'following': following.isoformat()}).scalar()
-    require(month_count < daily_limit * weekdays,
-            f"Monthly outreach allowance for this brand used up ({daily_limit * weekdays} this month). "
+    require(used['brand_month'] < month_limit,
+            f"Monthly outreach allowance for this brand used up ({month_limit} this month). "
             "It goes again next month.")
     # The inbox's warm-up limit is for cold emails; replies have the ceiling.
-    on_box = session.execute(text(
-        "SELECT count(*) FROM outreach_usage_events u JOIN outreach_messages m ON m.business_id=u.business_id AND m.id=u.message_id "
-        "WHERE u.business_id=:b AND u.mailbox_id=:mb AND u.local_send_date=:d AND u.state IN ('reserved','committed','unknown') " + cold),
-        {'b': bid, 'mb': str(mailbox_id), 'd': local.date().isoformat()}).scalar()
     name, label = 'This inbox', 'warm-up limit'
     if inbox is not None:
         from services.outreach_warmup import limit_and_reason
         name, (_, reason) = inbox[0], limit_and_reason(inbox[1], inbox[2], boost)
         label = {'your limit': 'your limit for this inbox', 'provider': "the email provider's limit"}.get(
             reason, 'warm-up limit')
-    require(on_box < cap, f"{name} has sent today's {cap} ({label}). It goes again tomorrow.")
+    require(used['inbox'] < cap, f"{name} has sent today's {cap} ({label}). It goes again tomorrow.")
 
 
 def settle_outreach_usage(session, business, *, operation_key, outcome, evidence):

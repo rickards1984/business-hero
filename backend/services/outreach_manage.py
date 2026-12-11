@@ -162,6 +162,35 @@ def mailbox_cap(session, business, user, ident, data):
     return {'mailbox_id': ident, **data}
 
 
+def campaign_cap(session, business, user, ident, data):
+    """OUT-30 A2: change a campaign's daily limit and only that: no pause, no
+    version bump, no change to its wording, review, permissions or cards.
+
+    Locks: the BUSINESS ROW first (`businesses ... FOR UPDATE`, the lock every
+    admission takes in prepare_claim before it reads a campaign), then the
+    campaign row. An admission in flight finishes first; the next one reads the
+    new limit. It deliberately does not take start()'s business_settings lock
+    first: admission takes settings THEN the business row, so taking the business
+    row first and then settings would be the reverse order (a deadlock). With
+    only the business row and then the campaign row, the order is a prefix of
+    admission's. Entitlement and the active owner are checked as start() does,
+    then again under that lock."""
+    send.require(aria_actions._is_active_owner(session, business, user), 'Active owner required', 403)
+    assert_feature_access(business, 'outreach', retained_history=True)
+    session.rollback()
+    send.require(send.rows(session, 'outreach_settings', business.id), 'Outreach setup required', 409)
+    session.rollback()
+    if not send.pg(session):    # SQLite has no row locks: take its writer lock before reading
+        session.execute(text('UPDATE businesses SET id=id WHERE id=:b'), {'b': str(business.id)})
+    fresh = _locked_authority(session, business, user)
+    row = campaign(session, business.id, ident)          # FOR UPDATE; 404 for another business's campaign
+    if data['daily_cap'] > row['daily_cap']:
+        growth(business, fresh)
+    send.update(session, 'outreach_campaigns', business.id, ident, daily_cap=data['daily_cap'], updated_at=send.now())
+    session.commit()
+    return {'campaign_id': str(ident), 'daily_cap': data['daily_cap']}
+
+
 def suppress(session, business, user, data):
     start(session, business, user)
     bid, moment = business.id, send.now()

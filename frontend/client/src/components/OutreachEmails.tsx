@@ -9,6 +9,7 @@ import { outreachError, useOutreachData, useRefreshOutreach } from '@/hooks/useO
 import { changed, Draft, DraftEmail, edit, payload, Problem, problems, stale, startDraft } from '@/lib/outreachEmailDraft';
 import { useShellMobile } from '@/hooks/useShellMobile';
 import { useAssistantName } from '@/hooks/useAssistantName';
+import { CardSkeleton } from '@/lib/ownerFields';
 
 // OUT-28a (Mike, 18 Nov 2026): edit an outreach email at any time, in plain
 // words. "Save and use from now on" saves AND approves (Mike's decision); the
@@ -43,7 +44,7 @@ export default function OutreachEmails({ businessId, owner, onSettings }: { busi
   const items = (campaigns.data?.items || []) as Campaign[];
   const [selected, setSelected] = useState('');
   useEffect(() => { if (!selected && items.length) setSelected(items[0].id); }, [items, selected]);
-  if (campaigns.isLoading) return <Typography>Loading your emails…</Typography>;
+  if (campaigns.isLoading) return <CardSkeleton rows={4} label="Loading your emails" />;
   if (campaigns.isError) return <Alert severity="warning">{outreachError(campaigns.error)} <Button onClick={() => campaigns.refetch()}>Try again</Button></Alert>;
   if (!items.length) return <Paper variant="outlined" sx={{ p: 3 }}><Typography>No campaigns yet. Finish setting up outreach on the Home tab and {assistantName} will draft your first three emails.</Typography></Paper>;
   const brandName = (id: string) => brands.data?.items?.find(b => b.id === id)?.name || '';
@@ -86,7 +87,7 @@ function CampaignEmailsPanel({ businessId, campaignId, owner, onSettings }: { bu
   const [draft, setDraft] = useState<Draft | null>(null);
   const [open, setOpen] = useState<number | null>(null);
   const [notice, setNotice] = useState(''), [error, setError] = useState(''), [busy, setBusy] = useState(false);
-  if (q.isLoading) return <Typography>Loading the emails…</Typography>;
+  if (q.isLoading) return <CardSkeleton rows={4} label="Loading the emails" />;
   if (q.isError || !data) return <Alert severity="warning">{outreachError(q.error)} <Button onClick={() => q.refetch()}>Try again</Button></Alert>;
   const fixes = data.emails.filter(e => e.placeholder);
   const issues = draft ? problems(draft) : [];

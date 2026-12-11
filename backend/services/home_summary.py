@@ -108,6 +108,13 @@ def emails_needing_action(conn, business_id: str, since: datetime) -> int:
     """), {"business_id": str(business_id), "since": since}).scalar() or 0)
 
 
+def outreach_last_7_days(conn, business, now: Optional[datetime] = None) -> dict:
+    """OUT-30 A3: the home's outreach figure is the one shared count (outreach
+    dashboard `counts`), the same as the Outreach screens and Aria's tool."""
+    from services import outreach_dashboard
+    return outreach_dashboard.counts(conn, business, "week", now or datetime.now(timezone.utc))
+
+
 def summary(conn, business_id: str, now: Optional[datetime] = None) -> dict:
     now = now or datetime.now(timezone.utc)
     today = uk_today(now)
@@ -136,8 +143,21 @@ def summary(conn, business_id: str, now: Optional[datetime] = None) -> dict:
             "accounting": max(accounting) if accounting else None,
         },
         "automated": recent_automated(conn, bid, now),
+        "outreach": _outreach_or_none(conn, bid, now),
         "replies": open_chase_replies(conn, bid),
     }
+
+
+def _outreach_or_none(conn, bid: str, now: datetime):
+    from types import SimpleNamespace
+    try:
+        return outreach_last_7_days(conn, SimpleNamespace(id=bid), now)
+    except Exception:   # a business with no outreach tables to read must never break the home
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
 
 
 def open_chase_replies(conn, business_id: str) -> list:

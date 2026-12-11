@@ -137,6 +137,10 @@ class MailboxCap(Body):
     daily_cap: int = Field(ge=1, le=20, strict=True)
 
 
+class CampaignCap(Body):
+    daily_cap: int = Field(ge=1, le=20, strict=True)
+
+
 class Suppression(Body):
     email: str
     reason: Literal['manual_opt_out']
@@ -233,6 +237,12 @@ def settings(body: Settings, context=Depends(get_user_business_context), session
 @router.patch('/mailboxes/{mailbox_id}')
 def mailbox(mailbox_id: UUID, body: MailboxCap, context=Depends(get_user_business_context), session: Session = Depends(get_session)):
     return execute(manage.mailbox_cap, session, context, body, mailbox_id)
+
+
+@router.put('/campaigns/{campaign_id}/daily-cap')
+def campaign_daily_cap(campaign_id: UUID, body: CampaignCap, context=Depends(get_user_business_context), session: Session = Depends(get_session)):
+    """OUT-30 A2: a campaign's own daily limit, and nothing else about it."""
+    return execute(manage.campaign_cap, session, context, body, campaign_id)
 
 
 @router.post('/suppressions')

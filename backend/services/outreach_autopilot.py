@@ -10,6 +10,7 @@ versions, and the business's entitlement. Answers to replies are never
 automatic. Every OUT-6 send rule still applies inside the claim.
 """
 
+import logging
 import random
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -35,6 +36,8 @@ TRUST_NEEDED = 5                                   # decision A
 MIN_GAP, RANDOM_GAP = timedelta(seconds=90), timedelta(seconds=30)
 LONDON = ZoneInfo("Europe/London")
 refuse = setup.refuse
+logger = logging.getLogger(__name__)
+STRANDED_AFTER = timedelta(minutes=10)   # OUT-30 A1: an automatic card older than this was never approved
 
 
 def now() -> datetime:
@@ -191,6 +194,7 @@ def revoke_business(session, business, user) -> dict:
     doc.pop(KEY, None)
     setup._save_settings_doc(session, bid, doc)
     session.commit()
+    clear_stranded(session, business, spare_in_flight=True)   # OUT-30 A1: waiting automatic cards are now "stopped"
     return {"on": False}
 
 
@@ -256,6 +260,7 @@ def revoke(session, business, user, campaign_id) -> dict:
     (doc.get(KEY) or {}).pop(str(campaign_id), None)
     setup._save_settings_doc(session, bid, doc)
     session.commit()
+    clear_stranded(session, business, spare_in_flight=True)
     return {"campaign_id": str(campaign_id), "enabled": False}
 
 
@@ -299,7 +304,7 @@ def _reserve_pace(session, bid: str, moment: datetime, gap: timedelta):
         return None, f"Next automatic email in about {minutes} minute(s)"
     token = _uuid.uuid4().hex
     kept = {"last_claim_at": current["last_claim_at"]} if current.get("last_claim_at") else {}
-    doc[PACE_KEY] = {**kept, "next_at": (moment + gap).isoformat(), "token": token}
+    doc[PACE_KEY] = {**kept, "next_at": (moment + gap).isoformat(), "token": token, "reserved_at": moment.isoformat()}
     setup._save_settings_doc(session, bid, doc)
     session.commit()
     return token, current
@@ -341,15 +346,154 @@ def claim_pace(session, bid: str, at: datetime) -> None:
     setup._save_settings_doc(session, bid, doc)
 
 
-def _due_enrolment(session, bid: str, campaign_id: str, moment: datetime):
+
+# ---- OUT-30 A1: who can act on a proposed send_outreach card ----------------
+
+def card_kind(payload, grant_valid: bool) -> str:
+    """Who can act on a proposed `send_outreach` card: "owner" (a person taps
+    Approve), "automatic" (Aria is sending it under the standing permission),
+    "automatic_stopped" (that permission no longer holds) or "invalid" (it
+    can never be sent). `authority_snapshot` and `automation` are judged by key
+    presence, as prepare_claim does; `raised_by` by truthiness."""
+    if not isinstance(payload, dict):
+        return "invalid"
+    if "authority_snapshot" in payload or payload.get("raised_by"):
+        return "invalid"
+    if "automation" not in payload:
+        return "owner"
+    marker = payload["automation"]
+    if not isinstance(marker, str) or marker != MARKER:
+        return "invalid"
+    return "automatic" if grant_valid else "automatic_stopped"
+
+
+def kind_of(session, business, payload, cache: Optional[dict] = None) -> str:
+    """card_kind with the grant re-read right now (never cached across calls;
+    `cache` only spares a list of cards the same read twice)."""
+    valid = False
+    if isinstance(payload, dict) and payload.get("automation") == MARKER:
+        cid = str(payload.get("campaign_id"))
+        if cache is not None and cid in cache:
+            valid = cache[cid]
+        else:
+            valid = valid_grant(session, business, cid)[0] is not None
+            if cache is not None:
+                cache[cid] = valid
+    return card_kind(payload, valid)
+
+
+def clear_stranded(session, business, moment: Optional[datetime] = None, *, spare_in_flight: bool = False) -> list:
+    """OUT-30 A1: clear this business's waiting send cards that nothing will
+    ever approve: an automatic card older than STRANDED_AFTER (its attempt died
+    between propose and approve), and an automatic_stopped or invalid card of
+    any age. Each goes through aria_actions.dismiss, a conditional
+    `proposed -> dismissed` UPDATE with no other lock: if approval won, it
+    answers 409 and the card is left alone. Nothing else is touched: no
+    enrolment, usage, job, message or pace record."""
+    moment = moment or now()
+    bid = str(business.id)
+    spare_after = None
+    if spare_in_flight:
+        # Called from a switch-off: an attempt that holds the pace slot right now may be
+        # between propose and approve. Its approve re-reads the permission under lock and
+        # refuses if it is off (then send_next dismisses the card itself), or sends if it
+        # was switched back on at once. The next run's sweep clears it if the attempt died.
+        pace = setup._settings_doc(session, bid).get(PACE_KEY) or {}
+        session.rollback()
+        slot, reserved, claimed = _parse(pace.get("next_at")), _parse(pace.get("reserved_at")), _parse(pace.get("last_claim_at"))
+        # In flight = a slot reserved and not yet claimed. An ordinary cooldown after a send (its claim
+        # is recorded at or after its reservation) is not in flight: its cards are cleared.
+        # Only the in-flight attempt's OWN card (raised at or after its reservation) is spared; a legacy
+        # record with no `reserved_at` cannot say which card that is, so it spares nothing.
+        if slot is not None and moment < slot and pace.get("token") and reserved is not None and (
+                claimed is None or claimed < reserved):
+            spare_after = reserved
+    found = session.execute(text(
+        "SELECT id, payload, created_at FROM aria_actions WHERE business_id = :b "
+        "AND action_type = 'send_outreach' AND status = 'proposed' ORDER BY created_at, id"),
+        {"b": bid}).fetchall()
+    session.rollback()
+    cache, cleared = {}, []
+    for ident, raw, created in found:
+        kind = kind_of(session, business, send.loads(raw) or {}, cache)
+        session.rollback()
+        made = _parse(created)
+        age = moment - made if made else None
+        if spare_after is not None and made is not None and made >= spare_after:
+            continue
+        if kind == "owner" or (kind == "automatic" and (age is None or age < STRANDED_AFTER)):
+            continue
+        try:
+            aria_actions.dismiss(session, business, str(ident))
+        except aria_actions.ActionRefused:
+            session.rollback()          # approval (or another sweeper) won: leave it
+            continue
+        cleared.append(str(ident))
+        logger.info("Cleared outreach card %s: kind=%s, waiting %d minutes", ident, kind,
+                    int(age.total_seconds() // 60) if age else -1)
+    return cleared
+
+
+def _sendable(session, bid: str, e, moment: datetime) -> bool:
+    """False for a due enrolment whose person can never be sent to now: opted
+    out (by address or domain), already replied, or past their first-email
+    deadline. The scheduler skips them, so one cannot hold its campaign back,
+    and "Coming up" never shows them. (prepare_claim still refuses them.)"""
+    found = send.rows(session, "outreach_prospects", bid, "AND id = :p", {"p": str(e["prospect_id"])})
+    if not found:
+        return False
+    p = found[0]
+    try:
+        from services import outreach_erasure
+        if not outreach_erasure.first_send_allowed(p, moment):
+            return False
+        address = send._address(p["email"])
+        for kind, value in (("email", p["email"]), ("domain", address.split("@")[-1])):
+            digest = send.suppression_digest(bid, kind, value)
+            if send.rows(session, "outreach_suppressions", bid,
+                         "AND key_type = :k AND (key_digest = :d OR key_digest = :s)",
+                         {"k": kind, "d": digest, "s": p["email_key"] if kind == "email" else digest}):
+                return False
+    except send.ActionRefused:
+        return True          # cannot tell (no key configured): let the claim decide
+    return not send.rows(session, "outreach_replies", bid, "AND prospect_id = :p", {"p": str(p["id"])})
+
+
+def due_enrolments(session, bid: str, campaign_id: str, moment: datetime, skip=frozenset()):
+    """THE selection: this campaign's due, sendable enrolments with no open card,
+    in the order the scheduler takes them (soonest due, then id). send_next
+    takes the first; plan() walks the rest, so the two cannot drift."""
     open_for = send.open_card_enrolments(session, bid)   # OUT-24: ids only, one query
     for e in send.rows(session, "outreach_enrolments", bid,
                        "AND campaign_id = :c AND state = 'active' AND takeover_at IS NULL ORDER BY next_due_at, id",
                        {"c": campaign_id}):
         due = _parse(e["next_due_at"])
-        if due and due <= moment and str(e["id"]) not in open_for:
-            return e
-    return None
+        if due and due <= moment and str(e["id"]) not in open_for and str(e["id"]) not in skip \
+                and _sendable(session, bid, e, moment):
+            yield e
+
+
+def _due_enrolment(session, bid: str, campaign_id: str, moment: datetime):
+    return next(due_enrolments(session, bid, campaign_id, moment), None)
+
+
+def campaign_ids(session, bid: str, doc: dict) -> list:
+    """The campaigns the scheduler tries, in the order it tries them: those
+    with an OUT-11 grant, plus (OUT-29 A3, switch on) every sending campaign
+    of the business; valid_grant re-checks each one."""
+    grants = dict(doc.get(KEY) or {})
+    if (doc.get(BUSINESS_KEY) or {}).get("on"):
+        for (cid,) in session.execute(text(
+                "SELECT id FROM outreach_campaigns WHERE business_id = :b AND status IN ('ready', 'running')"),
+                {"b": str(bid)}):
+            grants.setdefault(str(cid), {})
+        session.rollback()
+    # The shared selection only ever offers a campaign that can send (ready or running), whichever
+    # kind of permission it holds: a paused campaign keeping an old grant is not selected.
+    live = {str(cid) for (cid,) in session.execute(text(
+        "SELECT id FROM outreach_campaigns WHERE business_id = :b AND status IN ('ready', 'running')"), {"b": str(bid)})}
+    session.rollback()
+    return sorted(cid for cid in grants if cid in live)
 
 
 def send_next(session, business, campaign_id, *, moment: Optional[datetime] = None,
@@ -408,6 +552,28 @@ def send_next(session, business, campaign_id, *, moment: Optional[datetime] = No
             pass
         _release_pace(session, bid, token, previous)
         return {"sent": None, "waiting": exc.detail}
+    except Exception:
+        # OUT-30 A1: a crash must not strand the card. If approval never claimed it,
+        # dismiss it (conditional) and give back THIS attempt's slot (and only if
+        # still ours); a card approval already moved on is left exactly as it is.
+        session.rollback()
+        gave_up = False
+        try:
+            aria_actions.dismiss(session, business, card["id"])
+            gave_up = True
+        except aria_actions.ActionRefused:
+            session.rollback()
+            gave_up = _status_of(session, bid, card["id"]) == "failed"
+        except Exception:
+            session.rollback()
+            logger.exception("Could not clear outreach card %s after an error", card["id"])
+        if gave_up:
+            try:
+                _release_pace(session, bid, token, previous)
+            except Exception:
+                session.rollback()
+                logger.exception("Could not release the automatic-send slot after an error")
+        raise
     finally:
         # Whatever happened, the token never outlives this attempt (Codex OUT-11 review 4).
         session.info.pop(PACE_TOKEN, None)
@@ -418,26 +584,27 @@ def send_next(session, business, campaign_id, *, moment: Optional[datetime] = No
             "waiting": None if went else f"Send {result.get('status')}"}
 
 
+def _status_of(session, bid: str, action_id: str):
+    status = session.execute(text("SELECT status FROM aria_actions WHERE id = :i AND business_id = :b"),
+                             {"i": str(action_id), "b": bid}).scalar()
+    session.rollback()
+    return status
+
+
 def run_due(session, *, moment: Optional[datetime] = None) -> list:
     """From the scheduler: one automatic send per business per call, at most,
-    for any campaign with a valid permission. The pace does the spreading."""
+    for any campaign with a valid permission. The pace does the spreading.
+    Each business's stranded cards are cleared first (OUT-30 A1)."""
     moment = moment or now()
     sent = []
     rows = session.execute(text("SELECT business_id, settings FROM business_settings")).fetchall()
+    with_cards = {str(b) for (b,) in session.execute(text(
+        "SELECT DISTINCT business_id FROM aria_actions WHERE action_type = 'send_outreach' AND status = 'proposed'"))}
     session.rollback()
     for bid, raw in rows:
         doc = send.loads(raw) or {}
-        grants = dict(doc.get(KEY) or {})
-        whole = doc.get(BUSINESS_KEY) or {}
-        if whole.get("on"):
-            # OUT-29 A3: every sending campaign of this business; valid_grant
-            # re-checks the switch (its grantor must be THIS business's owner).
-            for (cid,) in session.execute(text(
-                    "SELECT id FROM outreach_campaigns WHERE business_id = :b AND status IN ('ready', 'running')"),
-                    {"b": str(bid)}):
-                grants.setdefault(str(cid), {})
-            session.rollback()
-        if not grants:
+        cids = campaign_ids(session, str(bid), doc)
+        if not cids and str(bid) not in with_cards:
             continue
         row = session.execute(text("SELECT * FROM businesses WHERE id = :b"), {"b": str(bid)}).mappings().first()
         session.rollback()
@@ -445,7 +612,12 @@ def run_due(session, *, moment: Optional[datetime] = None) -> list:
             continue
         business = SimpleNamespace(**row)
         business.feature_flags = send.loads(business.feature_flags) or {}
-        for cid in sorted(grants):
+        try:
+            clear_stranded(session, business, moment)
+        except Exception:
+            session.rollback()
+            logger.exception("Clearing stranded outreach cards failed")
+        for cid in cids:
             try:
                 out = send_next(session, business, cid)   # each reads the clock afresh
             except Exception:
@@ -455,3 +627,118 @@ def run_due(session, *, moment: Optional[datetime] = None) -> list:
                 sent.append(out["sent"])
                 break
     return sent
+
+
+# ---- OUT-30 A4: "Coming up", the scheduler's own order, projected -----------
+
+PLAN_SCAN = 200   # due emails looked at per campaign: more is never shown
+
+
+def _withhold_at(session, bid: str, p: dict) -> Optional[str]:
+    """OUT-13: the first-email deadline while it can still apply (no notice given, not contacted), else None."""
+    if not p or p.get("notice_provided_at") or not p.get("captured_at"):
+        return None
+    from services import outreach_erasure
+    if str(p["id"]) in outreach_erasure.contacted_ids(session, bid, [str(p["id"])]):
+        return None
+    return outreach_erasure.deadline(p).isoformat()
+
+
+def plan(session, business, moment: Optional[datetime] = None, limit: Optional[int] = 10) -> list:
+    """What will be sent next, in the order run_due/send_next will take it, and
+    what stops the rest. Read-only: it writes nothing, reserves nothing, and
+    shares the scheduler's selection (`campaign_ids`, `due_enrolments`) and its
+    limits (`outreach_limits.today`, which reads admission's own helpers), so the
+    two cannot drift. Empty while automatic sending is off.
+
+    Each item: enrolment_id, campaign_id, company, role, step (1-based), when
+    ("today" | "waiting") and, for "waiting", reason. No names or addresses."""
+    from services import outreach_limits
+    moment = moment or now()
+    bid = str(business.id)
+    doc = setup._settings_doc(session, bid)
+    cids = []
+    for cid in campaign_ids(session, bid, doc):
+        held, _ = valid_grant(session, business, cid)
+        if held:
+            cids.append(cid)
+    session.rollback()
+    if not cids:
+        return []
+    lim = outreach_limits.today(session, business, moment)
+    campaigns = {c["campaign_id"]: c for c in lim["campaigns"]}
+    inboxes = {i["mailbox_id"]: i for i in lim["inboxes"]}
+    brands = {b["brand_id"]: b for b in lim["brands"]}
+    cap_left = {k: max(0, c["limit"] - c["used"]) for k, c in campaigns.items()}
+    inbox_left = {k: min(i["cold_room"], i["ceiling_room"]) if "cold_room" in i else 0 for k, i in inboxes.items()}
+    day_left = {k: b["daily_left"] for k, b in brands.items()}
+    month_left = {k: b["month_left"] for k, b in brands.items()}
+
+    def refusal(cid: str) -> Optional[str]:
+        """Why this campaign cannot send its next email now, in admission's order."""
+        c = campaigns.get(cid)
+        if c is None:
+            return "held: campaign unavailable"
+        box = inboxes.get(c["mailbox_id"]) or {}
+        state = box.get("state")
+        if state == "paused":
+            return "paused"
+        if state == "outside_hours":
+            return "outside hours"
+        if state in ("weekend",):
+            return "outside hours (weekdays 9am to 5pm)"
+        if state in ("check_not_run", "check_failed", "not_registered"):
+            return "held: " + {"check_not_run": "today's inbox check hasn't run yet",
+                               "check_failed": "the inbox failed its check",
+                               "not_registered": "the inbox isn't set up for outreach"}[state]
+        if cap_left[cid] <= 0:
+            return "campaign limit reached; waits for tomorrow's room"
+        if day_left.get(c["brand_id"], 0) <= 0:
+            return "brand limit reached; waits for tomorrow's room"
+        if month_left.get(c["brand_id"], 0) <= 0:
+            return "monthly allowance used up"
+        if inbox_left.get(c["mailbox_id"], 0) <= 0:
+            return "inbox limit reached; waits for tomorrow's room"
+        return None
+
+    prospects = {}
+
+    def item(cid, e, when, reason=None):
+        pid = str(e["prospect_id"])
+        if pid not in prospects:
+            found = send.rows(session, "outreach_prospects", bid, "AND id = :p", {"p": pid})
+            prospects[pid] = found[0] if found else {}
+        p = prospects[pid]
+        return {"enrolment_id": str(e["id"]), "campaign_id": cid, "company": p.get("company"),
+                "role": p.get("role"), "step": int(e["next_step"]) + 1, "when": when, "reason": reason,
+                "withhold_at": _withhold_at(session, bid, p)}
+
+    queues = {cid: due_enrolments(session, bid, cid, moment) for cid in cids}
+    heads = {cid: next(queues[cid], None) for cid in cids}
+    out, today_items = [], 0
+    while True:
+        picked = False
+        for cid in cids:                       # run_due's order; one send per loop
+            e = heads[cid]
+            if e is None or refusal(cid) is not None:
+                continue
+            c = campaigns[cid]
+            out.append(item(cid, e, "today"))
+            cap_left[cid] -= 1
+            inbox_left[c["mailbox_id"]] -= 1
+            day_left[c["brand_id"]] -= 1
+            month_left[c["brand_id"]] -= 1
+            heads[cid] = next(queues[cid], None)
+            today_items, picked = today_items + 1, True
+            break
+        if not picked or (limit is not None and len(out) >= limit):
+            break
+    scanned = 0
+    for cid in cids:                           # the rest wait, each with what holds its campaign
+        e = heads[cid]
+        while e is not None and scanned < PLAN_SCAN * len(cids) and (limit is None or len(out) < limit):
+            out.append(item(cid, e, "waiting", refusal(cid)))
+            scanned += 1
+            e = next(queues[cid], None)
+    session.rollback()
+    return out if limit is None else out[:limit]

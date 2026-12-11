@@ -12,7 +12,8 @@ const LIVE = { staleTime: 30000, refetchOnMount: 'always' as const, refetchOnWin
 // at each contact's deadline (the select runs on every render).
 export const OUTREACH_REFRESH_MS = 5 * 60 * 1000;
 function hideByClock(data: OutreachResult, now: number): OutreachResult {
-  return { ...data, item: data.item ? withheld(data.item, now) : data.item, items: data.items?.map((i) => withheld(i, now)) };
+  // A response that is itself one person's record (the Coming up detail) carries its own deadline.
+  return { ...withheld(data as any, now), item: data.item ? withheld(data.item, now) : data.item, items: data.items?.map((i) => withheld(i, now)) };
 }
 export function useOutreachData(businessId: string | undefined, path: string, enabled = true) {
   // A new select each tick: TanStack re-runs it, so the clock alone hides.

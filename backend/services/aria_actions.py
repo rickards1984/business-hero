@@ -428,11 +428,35 @@ _COLUMNS = "id, action_type, payload, status, expires_at, error, result, created
 WITHHELD = "This contact's deadline passed, so their details are withheld and the email can't be sent."
 
 
+KIND_WORDS = {
+    "automatic": "Aria is sending this one automatically: nothing for you to approve.",
+    "automatic_stopped": "Automatic sending was switched off; this card will be cleared.",
+    "invalid": "This card can't be sent.",
+}
+
+
+def _with_kinds(session, business, views: list) -> list:
+    """OUT-30 A1: each `send_outreach` card says who can act on it (`kind`) and
+    whether a person may approve it (`can_approve`), so no screen offers a
+    button that cannot work. Re-read at the moment of asking, never stored."""
+    if not any(v.get("action_type") == "send_outreach" for v in views):
+        return views
+    from services import outreach_autopilot
+    cache, out = {}, []
+    for v in views:
+        if v.get("action_type") == "send_outreach" and isinstance(v.get("preview"), dict):
+            kind = outreach_autopilot.kind_of(session, business, v["preview"], cache)
+            v = dict(v, kind=kind, can_approve=kind == "owner" and v.get("status") == "proposed")
+        out.append(v)
+    return out
+
+
 def _shown(session, business, views: list) -> list:
     """OUT-13 core: an outreach card whose contact is past their first email's
     deadline shows nothing about them, from that moment, whatever the state
     of erasure (R3). One query for the whole list."""
     from services import outreach_erasure
+    views = _with_kinds(session, business, views)
     ids = {str((v.get("preview") or {}).get("prospect_id")) for v in views
            if v.get("action_type") in ("send_outreach", "reply_outreach") and isinstance(v.get("preview"), dict)
            and (v.get("preview") or {}).get("prospect_id")}
@@ -766,10 +790,11 @@ def _approve_outreach(session, business, action_id: str, row, user_id, version) 
     if not version or version != version_of(payload):
         session.rollback()
         raise ActionRefused(409, CHANGED)
-    if ((payload.get("automation") and not automatic) or payload.get("authority_snapshot")
+    if (("automation" in payload and not automatic) or "authority_snapshot" in payload
             or payload.get("raised_by")):
+        kind = outreach_autopilot.kind_of(session, business, payload)
         session.rollback()
-        raise ActionRefused(403, "Outreach is sent only when the owner approves it.")
+        raise ActionRefused(403, KIND_WORDS.get(kind, "Outreach is sent only when the owner approves it."))
     if row[3] != "proposed" or _is_expired(row[4]):
         _refuse_unclaimable(session, business, row)
     stored = row[2] if isinstance(row[2], str) else json.dumps(row[2])

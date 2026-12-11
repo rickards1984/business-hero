@@ -3,6 +3,7 @@ import { Alert, Button, Paper, Stack, Typography } from '@mui/material';
 import { apiRequest } from '@/lib/queryClient';
 import { OutreachRecord, outreachError, useOutreachData, useOutreachOwner, useRefreshOutreach } from '@/hooks/useOutreachData';
 import { useAssistantName } from '@/hooks/useAssistantName';
+import { CardSkeleton, TechnicalDetails, formatWhen, ownerValue } from '@/lib/ownerFields';
 export default function OutreachReplyCard({ businessId, reply }: { businessId: string; reply: OutreachRecord }) {
   const assistantName = useAssistantName();
   const detail = useOutreachData(businessId, `replies/${reply.id}`);
@@ -32,19 +33,22 @@ export default function OutreachReplyCard({ businessId, reply }: { businessId: s
     catch (e) { setError(outreachError(e)); } finally { setBusy(false); }
   }
   return <Paper variant="outlined" sx={{ p: 2, overflowWrap: 'anywhere' }}><Stack spacing={1}>
-    <Typography variant="subtitle1">Outreach reply · {reply.category || 'Unknown classification'}</Typography>
-    <Typography variant="body2">Confidence: {reply.confidence ?? 'unknown'} · {reply.resolution} · Received {reply.received_at}</Typography>
-    <Typography variant="body2">Mailbox: {reply.mailbox_id} · Assigned owner: {reply.owner_id || 'Unassigned'}</Typography>
+    <Typography variant="subtitle1">Reply · {ownerValue('category', reply.category) || 'Not sorted yet'}</Typography>
+    <Typography variant="body2">
+      {[reply.received_at ? `Received ${formatWhen(reply.received_at)}` : '', ownerValue('resolution', reply.resolution),
+        ownerValue('confidence', reply.confidence) ? `${assistantName} is ${ownerValue('confidence', reply.confidence)} sure of the reply type` : ''].filter(Boolean).join(' · ')}
+    </Typography>
     <Typography variant="body2">Handling this reply does not restart a sequence or release an answer slot.</Typography>
-    {item?.enrolments?.map((e: OutreachRecord) => <Typography key={e.id} variant="body2">Campaign {e.campaign_id}: {e.state} · {e.stop_reason || 'No stored stop reason'}{e.takeover_at ? ` · Taken over ${e.takeover_at}` : ''}</Typography>)}
-    {detail.isLoading ? <Typography>Loading original message…</Typography> : detail.isError ? <Alert severity="warning">Original message unavailable.</Alert> : original ? <>
-      <Typography>From: {original.from_email || 'Unavailable'}</Typography><Typography>{original.subject || 'No stored subject'}</Typography>
-      <Typography sx={{ whiteSpace: 'pre-wrap' }}>{original.body_text ?? 'Original content unavailable.'}</Typography>
+    {item?.enrolments?.map((e: OutreachRecord, n: number) => <Typography key={e.id || n} variant="body2">
+      Their emails: {ownerValue('status', e.state) || 'stopped'}{e.stop_reason ? ` · ${String(e.stop_reason).replace(/_/g, ' ')}` : ''}{e.takeover_at ? ` · you took over ${formatWhen(e.takeover_at)}` : ''}</Typography>)}
+    {detail.isLoading ? <CardSkeleton rows={2} label="Loading the message" /> : detail.isError ? <Alert severity="warning">Original message unavailable.</Alert> : original ? <>
+      {original.from_email && <Typography>From: {original.from_email}</Typography>}{original.subject && <Typography>{original.subject}</Typography>}
+      <Typography sx={{ whiteSpace: 'pre-wrap' }}>{original.body_text ?? 'The original message is not available.'}</Typography>
     </> : <Alert severity="info">Original content unavailable.</Alert>}
     {brief && <Paper variant="outlined" sx={{ p: 1.5, bgcolor: 'action.hover' }}><Stack spacing={1}>
       <Typography variant="subtitle2">{assistantName}'s briefing — to answer from your own email</Typography>
       {brief.retained === false && <Alert severity="info">This contact has passed its retention date, so their details and message are withheld from this briefing.</Alert>}
-      <Typography variant="body2"><strong>Who:</strong> {[brief.who?.name, brief.who?.role, brief.who?.company].filter(Boolean).join(', ') || 'Unknown'} · {brief.who?.email}</Typography>
+      <Typography variant="body2"><strong>Who:</strong> {[brief.who?.name, brief.who?.role, brief.who?.company].filter(Boolean).join(', ') || 'Not known'} · {brief.who?.email}</Typography>
       <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}><strong>They asked:</strong> {brief.asked?.text || 'Message unavailable'}</Typography>
       {brief.suggested_answer
         ? <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}><strong>Suggested answer:</strong> {brief.suggested_answer}</Typography>
@@ -58,6 +62,7 @@ export default function OutreachReplyCard({ businessId, reply }: { businessId: s
       </Stack>
     </Stack></Paper>}
     {error && <Alert severity="error">{error}</Alert>}
+    <TechnicalDetails record={{ reply, detail: detail.data?.item }} />
     {reply.resolution !== 'resolved' && reply.resolution !== 'dismissed' && <Stack direction="row" spacing={2} useFlexGap flexWrap="wrap">
       <Button sx={{ minHeight: 44 }} disabled={!owner.data || busy} onClick={showBrief}>{assistantName}'s briefing</Button>
       <Button sx={{ minHeight: 44 }} disabled={!owner.data || busy} onClick={() => act('handover')}>I'll handle this</Button>
