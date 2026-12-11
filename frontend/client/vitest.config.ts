@@ -6,5 +6,8 @@ import viteConfig from './vite.config';
 export default mergeConfig(viteConfig, defineConfig({
   test: {
     env: { VITE_API_BASE_URL: 'http://api.test' },
+    // OUT-30 (Mike, 11 Dec 2026): screen tests import whole pages; under check.sh full's load the first import can
+    // pass the 5 s default. A slower start is not a wrong answer.
+    testTimeout: 15000,
   },
 }));
