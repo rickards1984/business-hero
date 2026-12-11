@@ -294,3 +294,5 @@ Part B, vitest (`cd frontend/client && npx --no-install vitest run`, part of `./
 ### Codex test review 3: APPROVED (11 Dec 2026)
 
 No new blockers (`audits/OUT-30-CODEX-TEST-REVIEW-3.md`). Its one note on test 8 (a date-only comparison) is tightened to a real time comparison. Next: Mike's yes on the failing tests → implementation (Sonnet) → Codex code review.
+
+- **Mike, 11 Dec 2026: yes to the failing tests** ("Yes, build it"). Implementation (Sonnet) next, then Codex code review.
