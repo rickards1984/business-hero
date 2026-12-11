@@ -89,14 +89,14 @@ It lists every outreach card of the last 14 days, not only open ones, so strande
 *Who can act on a proposed `send_outreach` card* (one function, `outreach_autopilot.card_kind(payload, grant_valid)`):
 | Kind | Test | Shown to people as | Approve button |
 |---|---|---|---|
-| `owner` | no `automation`, no `raised_by`, no `authority_snapshot` key | as today | yes (owner only, unchanged) |
+| `owner` | **no `automation` key** (absent, not merely falsy: `prepare_claim` refuses any `automation` key on a manual send), `raised_by` absent or falsy, **no `authority_snapshot` key** | as today | yes (owner only, unchanged) |
 | `automatic` | `automation == MARKER` exactly, no `raised_by`, no `authority_snapshot` key, grant still valid | "Aria is sending this automatically" | **no** |
 | `automatic_stopped` | as `automatic` but the grant is no longer valid (switched off, owner left, entitlement lost) | "Automatic sending stopped; Aria will clear this" | no |
 | `invalid` | anything else: `raised_by` set, `authority_snapshot` key present (even empty), an unknown or malformed `automation` value | "This can't be sent; Aria will clear it" | no |
 
 Truthiness vs presence: `invalid` uses **key presence** for `authority_snapshot` (as `prepare_claim` does) and truthiness for `raised_by`. No kind is ever converted into another's authority; `aria_actions.approve`'s checks are unchanged, only its 403 wording becomes kind-specific ("Aria is sending this one automatically: nothing for you to approve" / "Automatic sending was switched off; this card will be cleared" / "This card can't be sent").
 
-*Where:* the cards API (`aria_actions` list and single-card get) returns `kind` and `can_approve`; the shared `ApprovalCard` renders Approve only when `can_approve`, so Home, Outreach campaign settings, Assistant chat and Realtime Voice all follow. A card already on screen re-reads its state before Approve (existing single-card get) and swaps to the new kind. Home's approval count counts only `owner` cards; the others are counted as "N being sent automatically". Aria's `list_aria_actions` says "being sent automatically" instead of "awaiting owner approval" for those kinds.
+*Where:* the cards API (`aria_actions` list and single-card get) returns `kind` and `can_approve`; the shared `ApprovalCard` renders Approve only when `can_approve`, so Home, Outreach campaign settings, Assistant chat and Realtime Voice all follow. A card already on screen re-reads its state before Approve (existing single-card get) and swaps to the new kind. Home's approval count counts only `owner` cards; only `automatic` cards are counted as "N being sent automatically"; `automatic_stopped` and `invalid` are counted nowhere (they are cleared on the next loop). Aria's `list_aria_actions` describes each kind in its own words instead of "awaiting owner approval".
 
 *Duplicate guards untouched:* `outreach_send._OPEN`, `OPEN_CARD_WHERE` and `open_card_enrolments()` keep counting **every** proposed or executing card, whatever its kind. Hiding a button never frees an enrolment.
 
@@ -112,8 +112,12 @@ Truthiness vs presence: `invalid` uses **key presence** for `authority_snapshot`
 *Switching automatic sending off* (OUT-29 `revoke_business` and per-campaign revoke): after the switch commits, still-proposed `automatic` cards of this business become `automatic_stopped` by definition and are dismissed by the same `clear_stranded` call made immediately; Aria raises owner cards on her next run (OUT-29 A4, within today's room). No card changes authority in place.
 
 **A2. One daily limit (per D1).**
-- **`outreach_limits.today(session, business, moment)`** → per inbox: `limit`, `used` (reserved + committed + unknown cold usage events for this UK date, as `_cold_limits` counts), `left`, `state` (`sending | done_for_today | paused | check_not_run | check_failed | outside_hours | weekend | not_registered`), `binding` (`warmup | boost | owner_inbox | brand | provider | month`), per campaign on that inbox `{campaign_id, campaign_limit, campaign_used, binds}`, and `next_step` as **conditions, not a date** ("20 a day after 2 more sending days, if the record stays clean"). It reads the same rows and helpers that admission reads (`mailbox_daily_cap`, `_cold_limits`' counts, `follow`), never its own copy of the rules.
-- **Oracle:** for each scenario the test drives real admissions (`reserve_outreach_usage` through the fake provider) until refused; `today().left` before the run must equal the number admitted, and the refusal's message must name `binding`. Shared capacity: two campaigns on one inbox (one campaign's cap must not cap the inbox), two inboxes on one brand (the brand limit is shared), a `reserved` and an `unknown` event already today, an open card (cards are not usage; they don't reduce `left`), the provider ceiling, the monthly allowance, a failed check, paused, weekend, before 7am check, after 17:00.
+- **`outreach_limits.today(session, business, moment)`** returns three levels, each read from the same rows and helpers admission reads (`mailbox_daily_cap`, `_cold_limits`' counts, `follow`), never its own copy of the rules. `used` everywhere = reserved + committed + unknown cold usage events for this UK date, as `_cold_limits` counts.
+  - **Brand:** `limit`, `used`, `left`. Shared by every inbox and campaign of the brand.
+  - **Inbox:** `limit`, `used`, `headroom` = what this inbox could still send today **if no other inbox of the brand sends** = min(inbox room, brand `left`). It is conditional headroom, not an allocation: two inboxes may each show 8 when the brand has 8 left, and the screen then says "8 left today across ops@ and admin@" at brand level. `state` (`sending | done_for_today | paused | check_not_run | check_failed | outside_hours | weekend | not_registered`) and `binding` (`warmup | boost | owner_inbox | brand | provider | month`).
+  - **Campaign:** `limit`, `used`, `headroom` = min(campaign room, its inbox's `headroom`), `binding` adds **`campaign`** (`_cold_limits` checks the campaign first, so a campaign at its limit refuses with the campaign message whatever else is full).
+  - `next_step` as **conditions, not a date** ("20 a day after 2 more sending days, if the record stays clean").
+- **Oracle** (through the **full claim path**, `send_next` / `aria_actions.approve` with the fake provider, so sending hours, pause, today's check and grants apply, not `reserve_outreach_usage` alone): (a) one campaign sending alone: admitted until refused == its `headroom`, and the refusal message names its `binding`; (b) one inbox with all its campaigns sending: total admitted == min(inbox `headroom`, sum of campaign headrooms); (c) two inboxes of one brand both sending: total admitted == brand `left`. A `reserved` and an `unknown` event already today reduce every level; an open card does not (cards are not usage). In each non-`sending` `state`, the claim path admits 0 and `headroom` is reported as 0.
 - `left = 0` alone never means "done for today": the screen uses `state`.
 - **Campaign cap one-tap: `PUT /outreach/campaigns/{id}/daily-cap {"daily_cap": 1..20}`**, modelled on `outreach_manage.mailbox_cap`: `start()` (active owner, entitlement, the business row locked FOR UPDATE, the same lock admission takes), then the campaign row FOR UPDATE, update **`daily_cap` only**. No pause, no version bump, no change to its sequence, first-batch review, grants or cards. Raising calls `growth()` as `mailbox_cap` does. "Let the inbox decide" sends 20 (the existing value that follows the boost; no null, no migration). Lowering is the same call with a smaller number.
 - In-flight sends need no refusal: an admission already made keeps its reservation; the next admission reads the new cap under the same business lock. Test: an admission paused holding the business lock → the cap change waits on it (blocked_by) → after it commits, the next admission uses the new cap.
@@ -123,9 +127,9 @@ Truthiness vs presence: `invalid` uses **key presence** for `authority_snapshot`
 **A3. One count of "sent" (per D2).** `outreach_dashboard.counts(session, business, period, moment, brand_id=None)` is the one source; `build()`, the Outreach Today strip, Aria home (`home_summary`, today seven rolling days of automatic actions) and Aria's outreach tool all call it. Tests: accepted timestamp, not claim date, decides the day; 23:59 vs 00:01 UK, both sides of a DST change; a person first emailed before the period with a follow-up inside it (counted in sent, not contacted); imported, failed and unknown-outcome messages (not sent); a bespoke reply (in "replies you sent", not "emails sent"); brand filter; another business's messages never counted.
 
 **A4. Grounded "Coming up" and "today" timeline** (`outreach_dashboard.today(session, business, moment)`, tenant-scoped; Aria's outreach tool reads the same):
-- Coming up: this business's active enrolments in `ready` campaigns with `next_due_at` ≤ end of today (UK), not suppressed, no open card, ordered `next_due_at, id`; the first `left` across inboxes are "today", the rest "next weekday". Company and role only; name and email on the detail call.
-- Timeline: today's accepted sends (count, automatic or approved), today's research run from the stored research state (`outreach_research` config `last_run` = today and its `summary`: found / kept / rejected with reasons as stored; only the latest run is stored, so the timeline shows that one), warm-up steps or holds from `outreach_warmup_log` and `outreach_warmup.status()`, replies received. Each line from a stored row; nothing estimated.
-- Tests: another business's rows never appear; a suppressed or opted-out prospect never appears in Coming up; the order matches the order `send_next` actually takes (drive it and compare).
+- **Coming up is a projection of the scheduler, not a separate ordering.** `outreach_autopilot.plan(session, business, moment, limit=10)` walks the same selection `run_due`/`send_next` use (campaigns in status `ready` or `running` with a valid grant, in `run_due`'s campaign order; within a campaign `_due_enrolment`'s order; one send per loop), refactored into one shared generator so the two cannot drift, consuming A2's campaign/inbox/brand headroom as it goes. Each planned email is `today` or `waiting` with the reason that stops it (`campaign limit`, `inbox limit`, `brand limit`, `monthly allowance`, `held: <warm-up reason>`, `paused`, `outside hours`), worded conditionally ("waits for tomorrow's room" only when the reason is a daily limit). Shown only while automatic sending is on; when it's off, owner cards are the plan. Company and role only; name and email on the detail call.
+- Timeline: today's accepted sends (A3 counts, automatic or approved), warm-up steps or holds from `outreach_warmup_log` and `outreach_warmup.status()`, replies received, and research: **only when `last_summary_at` falls on today's UK date** is the stored `summary` shown, verbatim as "Latest research (10:12): <summary>" (prose; no numbers parsed out of it; the latest audience's summary overwrites earlier ones, so only that one is shown). If `last_run` is today but `last_summary_at` isn't: "Research started today; no results recorded yet". Neither today: "No research today". Each line from a stored row; nothing estimated.
+- Tests: another business's rows never appear; a suppressed or opted-out prospect never appears in Coming up; `plan()` equals the order `send_next` actually takes, driven loop by loop, with two campaigns whose due dates oppose their id order, a `running` campaign, a campaign at its cap and two inboxes sharing a brand limit; research: crash after the `last_run` claim (yesterday's summary not shown as today's), a stale summary, two audiences in one day (only the latest shown, with its time).
 
 ## Part B (AMBER, UI)
 
@@ -176,7 +180,7 @@ A1, clearing
 16. Switching automatic sending off (business-wide and per campaign): proposed automatic cards are dismissed straight away; the next run raises owner cards within today's room; no card's payload changes.
 
 A2, limits
-17. `today()` oracle (admit until refused; `left` equals the number admitted; the refusal names `binding`) for: warm-up 5 and 10; boost 30; owner inbox limit 3; campaign 5 binding; brand limit 8 shared by two inboxes; two campaigns on one inbox (one at 2, the other unlimited: the inbox still gives its full limit); one `reserved` and one `unknown` event already today; an open card (does not reduce `left`); provider ceiling; monthly allowance.
+17. `today()` oracle, cases (a)–(c) of A2 through the full claim path, for: warm-up 5 and 10; boost 30; owner inbox limit 3; campaign 5 binding (refusal names `campaign`); brand limit 8 shared by two inboxes (each shows headroom 8; together they admit 8); two campaigns on one inbox (one at 2, the other at 20: the inbox still gives its full limit); one `reserved` and one `unknown` event already today; an open card (does not reduce headroom); provider ceiling; monthly allowance; paused, outside hours and check-not-run (0 admitted, headroom 0).
 18. `state` for: paused, check not run (before 07:00), check failed, weekend, after 17:00, not registered, done for today; `left` never negative.
 19. Campaign cap PUT: owner raises 5 → 20 → admissions follow the inbox; nothing else on the campaign changes (status, version, sequence, first-batch review, grants, open cards); lowering 20 → 3 binds at 3.
 20. Campaign cap PUT refused: staff, admin, former owner (403); another business's campaign (404); 0, 21, "20", 20.5, null, missing body (422).
@@ -185,8 +189,8 @@ A2, limits
 A3/A4, counts and today
 22. The D2 cases in A3 (accepted vs claim date, UK midnight, DST, first email before the period, imported, failed, unknown, bespoke reply, brand filter, another business).
 23. Aria home, Outreach Today, Results and Aria's tool give the same numbers for the same period.
-24. Coming up: order equals `send_next`'s actual order; no suppressed, opted-out, open-card or other-business prospect; names absent from the list, present on detail.
-25. Timeline lines each match a stored row; another business's research or sends never appear.
+24. Coming up: `plan()` equals `send_next`'s actual order loop by loop in the A4 cases; waiting reasons match the refusal `send_next` meets; no suppressed, opted-out, open-card or other-business prospect; names absent from the list, present on detail.
+25. Timeline lines each match a stored row; research shown only with `last_summary_at` today (crash-after-claim, stale summary and two-audience cases); another business's research or sends never appear.
 
 Part B, vitest (`cd frontend && npx --no-install vitest run`, part of `./check.sh`):
 - `ApprovalCard` renders Approve only when `can_approve`; each non-owner kind shows its line and no button.
@@ -208,7 +212,8 @@ Part B, vitest (`cd frontend && npx --no-install vitest run`, part of `./check.s
 
 - Packet drafted 11 Dec 2026 (Claude).
 - Codex packet review 1: CHANGES REQUESTED (`audits/OUT-30-CODEX-PACKET-REVIEW-1.md`); answered in this revision (table below).
-- Next: Codex packet review 2 → Mike's decisions D1–D4 → tests.
+- Codex packet review 2: CHANGES REQUESTED, three P2s (`audits/OUT-30-CODEX-PACKET-REVIEW-2.md`), answered below.
+- Next: Codex packet review 3 → Mike's decisions D1–D4 → tests.
 
 ### Codex packet review 1: where each finding is answered
 
@@ -222,3 +227,14 @@ Part B, vitest (`cd frontend && npx --no-install vitest run`, part of `./check.s
 | Approve surfaces | F4 corrected; `ApprovalCard` (Home, campaign settings, chat, voice) and the single-card re-read; `list_aria_actions` wording |
 | Diagnostic SQL | by business id, last 14 days of all statuses, raw `automation`/`raised_by`/`authority_snapshot` values, `expires_at` |
 | Packet fields, commands | Outcome, dependencies, affected systems, non-goals, budget, repair cycles, commands added; no Playwright in the repo, so B6 is a recorded walkthrough |
+
+
+### Codex packet review 2: where each finding is answered
+
+| Finding | Answer |
+|---|---|
+| Owner kind: automation key absent | A1 table: `automation` and `authority_snapshot` by key absence |
+| "Others" counted as automatic | A1: only `automatic` counted as being sent; stopped/invalid counted nowhere |
+| 1 capacity oracle | A2: brand/inbox/campaign levels; inbox headroom is conditional, stated; `campaign` binding added; oracle (a)–(c) through the full claim path; test 17 |
+| 2 Coming up order | A4: `plan()` shares `run_due`'s selection generator (ready + running, campaign order, one per loop) and A2 headroom; conditional waiting reasons; test 24 |
+| 3 research today | A4: research shown only when `last_summary_at` is today, verbatim, latest only; pending/none wording; crash, stale, two-audience tests; test 25 |
