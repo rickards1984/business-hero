@@ -290,3 +290,7 @@ Part B, vitest (`cd frontend/client && npx --no-install vitest run`, part of `./
 | P1 held/unknown reads `all_used` before its source row exists | the inbox's `outreach_daily_usage` row is inserted before `today()` is called |
 | Carry-forward partials fixed now | test 11 requires the claim's refusal to be an `ActionRefused` 404/409 (card no longer proposed); test 8 checks the job is `completed` and nothing more is due; two-audience research checks the latest time; the Postgres dismiss race waits on `pg_blocking_pids` instead of a sleep |
 | Carry-forward partials left for code review | HTTP-level route tests, rendered screens (Part B), review rows: written with the implementation and checked at Codex code review (stated in Tests) |
+
+### Codex test review 3: APPROVED (11 Dec 2026)
+
+No new blockers (`audits/OUT-30-CODEX-TEST-REVIEW-3.md`). Its one note on test 8 (a date-only comparison) is tightened to a real time comparison. Next: Mike's yes on the failing tests → implementation (Sonnet) → Codex code review.

@@ -336,7 +336,10 @@ def test_after_clearing_the_same_email_goes_once_on_the_next_run(h, monkeypatch)
     assert [u[0] for u in usage] == ["committed"] and [j[0] for j in jobs] == ["completed"]
     due = h.s.execute(text("SELECT next_due_at FROM outreach_enrolments WHERE id = :e"), {"e": ENROLMENT}).scalar()
     h.s.rollback()
-    assert due is None or str(due) > NOW.isoformat()[:10], "nothing more is due now (one-step sequence: no next due)"
+    if due is not None:                                   # one-step sequence: normally no next due at all
+        from datetime import datetime as _dt
+        when = due if isinstance(due, _dt) else _dt.fromisoformat(str(due))
+        assert when.replace(tzinfo=when.tzinfo or NOW.tzinfo) > NOW, "nothing more is due now"
     for minutes in (13, 16, 30):                        # later loops never send it again
         at[0] = NOW + timedelta(minutes=minutes)
         autopilot.run_due(h.s, moment=at[0])
