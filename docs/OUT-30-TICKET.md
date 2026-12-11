@@ -282,3 +282,11 @@ Part B, vitest (`cd frontend/client && npx --no-install vitest run`, part of `./
 | 6 P2 owner_left, brittle home test, exception contract | the replacement owner approves; separate departed-owner refusal; the source-identifier test replaced by Aria's `get_outreach_dashboard` tool test plus the vitest home lines; A1 now states ActionRefused → returned, other Exception → re-raised |
 | Numbered gaps | added: entitlement → stopped (1); home approval count (2, vitest); malformed and populated-snapshot approvals (3); owner card → switch on → re-read (4); log age, no prospect data (6); post-DST midnight, two emails one person (22); Aria tool (23); address-only opt-out, plan vs actual sends at a campaign cap, 10 shown + overflow, no clock times (24); exact sent counts, warm-up step and replies today, research at UK midnight (25); admin, entitlement, first-batch review preserved (19–20); before-07:00 and required `not_registered` (18) |
 | Part B breadth | Part B is AMBER; contracts pinned now (plus the limit row's click storing 20 and the home approval count); rendered-screen coverage comes with the implementation and is checked at code review and the walkthrough (stated in Tests) |
+
+### Codex test review 2: where each finding is answered
+
+| Finding | Answer |
+|---|---|
+| P1 held/unknown reads `all_used` before its source row exists | the inbox's `outreach_daily_usage` row is inserted before `today()` is called |
+| Carry-forward partials fixed now | test 11 requires the claim's refusal to be an `ActionRefused` 404/409 (card no longer proposed); test 8 checks the job is `completed` and nothing more is due; two-audience research checks the latest time; the Postgres dismiss race waits on `pg_blocking_pids` instead of a sleep |
+| Carry-forward partials left for code review | HTTP-level route tests, rendered screens (Part B), review rows: written with the implementation and checked at Codex code review (stated in Tests) |

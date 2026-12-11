@@ -255,6 +255,10 @@ def test_held_and_unknown_emails_today_reduce_every_level(h, monkeypatch):
         add(h.s, "usage_events", operation_key=f"held:{state}", kind="outreach_emails_sent", quantity=1, state=state,
             mailbox_id=BOX, local_send_date="2026-10-23", message_id=message, period_start=STAMP, period_end=STAMP)
     h.s.commit()
+    h.s.execute(text("INSERT INTO outreach_daily_usage (id, business_id, scope_type, scope_id, local_date, "
+                     "reserved, accepted, unknown) VALUES (:i, :b, 'mailbox', :m, '2026-10-23', 1, 0, 1)"),
+                {"i": str(__import__("uuid").uuid4()), "b": A, "m": BOX})
+    h.s.commit()                                                       # the inbox's all-mail aggregate, as admission keeps it
     today = limits().today(h.s, h.b, NOW)
     assert of(today, "brands", "brand_id", BRAND)["daily_used"] == 4
     assert of(today, "inboxes", "mailbox_id", BOX)["cold_used"] == 2
@@ -263,10 +267,6 @@ def test_held_and_unknown_emails_today_reduce_every_level(h, monkeypatch):
     box = of(today, "inboxes", "mailbox_id", BOX)
     assert box["headroom"] == 8                                               # min(10 - 2, 30 - 2, 20 - 4)
     assert box["all_used"] == 2, "held and unknown count against the safety ceiling too"
-    h.s.execute(text("INSERT INTO outreach_daily_usage (id, business_id, scope_type, scope_id, local_date, "
-                     "reserved, accepted, unknown) VALUES (:i, :b, 'mailbox', :m, '2026-10-23', 1, 0, 1)"),
-                {"i": str(__import__("uuid").uuid4()), "b": A, "m": BOX})
-    h.s.commit()
     assert go(h, monkeypatch)[0] == 8
 
 

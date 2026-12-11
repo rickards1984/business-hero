@@ -354,6 +354,7 @@ def test_two_audiences_today_show_only_the_latest_with_its_time(h):
     research(h, summary="Second audience: 5 kept.", last_summary_at=(NOW - timedelta(hours=1)).isoformat())
     lines = [t for t in timeline(h) if t["kind"] == "research"]
     assert len(lines) == 1 and "Second audience" in lines[0]["text"] and "First" not in lines[0]["text"]
+    assert lines[0]["at"] == (NOW - timedelta(hours=1)).isoformat()
 
 
 def test_todays_sends_in_the_timeline_match_the_shared_count(h):

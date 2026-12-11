@@ -157,7 +157,14 @@ def test_a_dismiss_during_an_approval_in_flight_waits_and_loses(pg, monkeypatch)
         t1.start()
         assert holding.wait(10)
         t2.start()
-        time.sleep(0.5)
+
+        def dismiss_blocked():
+            with pg.engine.connect() as c:
+                return c.execute(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                                      "AND :p = ANY(pg_blocking_pids(pid)) AND query ILIKE '%dismissed%'"),
+                                 {"p": holder["pid"]}).scalar()
+        wait_for(dismiss_blocked, "the dismiss to wait on the approval holding the card")
+        assert "dismiss" not in results
     finally:
         release.set()
         t1.join(15)

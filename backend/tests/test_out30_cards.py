@@ -333,7 +333,10 @@ def test_after_clearing_the_same_email_goes_once_on_the_next_run(h, monkeypatch)
     jobs = h.s.execute(text("SELECT status FROM outreach_dispatch_jobs")).fetchall()
     h.s.rollback()
     assert int(enrolment[0]) == 1, "moved on to the next email in the sequence"
-    assert [u[0] for u in usage] == ["committed"] and len(jobs) == 1
+    assert [u[0] for u in usage] == ["committed"] and [j[0] for j in jobs] == ["completed"]
+    due = h.s.execute(text("SELECT next_due_at FROM outreach_enrolments WHERE id = :e"), {"e": ENROLMENT}).scalar()
+    h.s.rollback()
+    assert due is None or str(due) > NOW.isoformat()[:10], "nothing more is due now (one-step sequence: no next due)"
     for minutes in (13, 16, 30):                        # later loops never send it again
         at[0] = NOW + timedelta(minutes=minutes)
         autopilot.run_due(h.s, moment=at[0])
@@ -421,6 +424,9 @@ def test_clearing_that_wins_during_the_reply_search_stops_the_send(h, monkeypatc
     out = autopilot.send_next(h.s, h.b, CAMPAIGN, rng=lambda: 0.0)
     assert len(seen["cleared"]) == 1, "the sweep really dismissed the card"
     assert "prepare_refused" in seen, "the claim was reached and refused"
+    refusal = seen["prepare_refused"]
+    assert isinstance(refusal, aria_actions.ActionRefused) and refusal.status_code in (404, 409), \
+        "refused because the card is no longer proposed, not for some other reason"
     assert out["sent"] is None and len(h.p.sends) == 0
     after = ledger(h)
     assert {k: after[k] for k in ("enrolments", "usage", "jobs", "messages")} == \
