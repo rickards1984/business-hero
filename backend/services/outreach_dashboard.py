@@ -25,7 +25,7 @@ HUMAN = ("interested", "question", "not_now", "unsubscribe", "objection", "wrong
 POSITIVE = ("interested", "referral")
 OUTCOMES = ("meeting", "won", "closed")
 STAGES = ("found", "ready", "contacted", "replied", "interested", "meeting", "won", "closed")
-PERIODS = ("week", "month", "all")
+PERIODS = ("today", "week", "month", "all")
 OUTCOMES_KEY = "outreach_outcomes"
 APPROVAL_KINDS = ("send_outreach", "reply_outreach")
 FAILURE_WINDOW = timedelta(days=7)
@@ -48,9 +48,11 @@ def _window(period: str, moment: datetime) -> Optional[datetime]:
     """The start of the period: the last 7 UK days, the UK calendar month, or
     None for all time."""
     if period not in PERIODS:
-        refuse(422, "The period must be week, month or all.")
+        refuse(422, "The period must be today, week, month or all.")
     local = moment.astimezone(_london())
-    if period == "week":
+    if period == "today":
+        first = local.date()
+    elif period == "week":
         first = (local - timedelta(days=6)).date()
     elif period == "month":
         first = local.date().replace(day=1)
@@ -100,6 +102,49 @@ def _records(session, bid: str) -> dict:
     replies = q("SELECT prospect_id, category, resolution, received_at FROM outreach_replies WHERE business_id = :b")
     return {"brands": brands, "lia_brand": lia_brand, "campaigns": campaigns, "prospects": prospects,
             "messages": messages, "replies": replies}
+
+
+def counts(session, business, period: str, moment: Optional[datetime] = None, brand_id=None) -> dict:
+    """OUT-30 A3 (D2): THE count of "sent", for every screen and for Aria.
+    "emails sent" = outreach emails (first emails and follow-ups) the provider
+    ACCEPTED, by the UK date of acceptance; the owner's replies are counted
+    apart ("replies you sent"); "people contacted" = people whose FIRST email was
+    accepted in the period; "automatic" = how many of the emails sent were sent
+    by Aria under the standing permission. Imported, failed and unknown-outcome
+    messages are never sent. Periods: today (UK date), week (the last 7 UK
+    dates), month (from the 1st, UK), all."""
+    moment = moment or now()
+    start = _window(period, moment)
+    bid = str(business.id)
+    brand = None if brand_id in (None, "", "all") else str(brand_id)
+    first, emails, replies, automatic = {}, 0, 0, 0
+    for m in session.execute(text(
+            "SELECT m.prospect_id, m.kind, coalesce(m.accepted_at, m.created_at) AS accepted_at, "
+            "m.authority_snapshot, c.brand_id "
+            "FROM outreach_messages m LEFT JOIN outreach_campaigns c "
+            "ON c.business_id = m.business_id AND c.id = m.campaign_id "
+            "WHERE m.business_id = :b AND m.direction = 'outbound' AND (m.origin IS NULL OR m.origin = 'live') AND m.state = 'accepted'"),
+            {"b": bid}).mappings():
+        if brand is not None and str(m["brand_id"]) != brand:
+            continue
+        when = _parse(m["accepted_at"])
+        if when is None or when > moment:
+            continue
+        bespoke = m["kind"] == "bespoke"
+        if not bespoke:
+            pid = str(m["prospect_id"])
+            if pid not in first or when < first[pid]:
+                first[pid] = when
+        if start is not None and when < start:
+            continue
+        if bespoke:
+            replies += 1
+        else:
+            emails += 1
+            if (send.loads(m["authority_snapshot"]) or {}).get("automation"):
+                automatic += 1
+    contacted = sum(1 for when in first.values() if start is None or when >= start)
+    return {"emails_sent": emails, "people_contacted": contacted, "replies_you_sent": replies, "automatic": automatic}
 
 
 def _accepted_live(m: dict) -> bool:
@@ -190,10 +235,13 @@ def build(session, business, *, brand_id=None, period: str = "week", moment: Opt
         undone marks are removed; a prospect deleted by retention drops out)."""
         return sum(1 for pid, o in outcomes.items() if pid in people
                    and any(e["outcome"] == kind and _in(e.get("at"), start, moment) for e in o["events"]))
-    contacted = len(cohort)
+    shared = counts(session, business, period, moment, brand_id=brand)   # the one count (OUT-30 A3)
+    contacted = shared["people_contacted"]
     results = {
         "contacted": contacted,
-        "emails_sent": sum(1 for m in sends if _accepted_live(m) and _in(m["accepted_at"], start, moment)),
+        "emails_sent": shared["emails_sent"],
+        "automatic": shared["automatic"],
+        "replies_you_sent": shared["replies_you_sent"],
         "replied": len(replied),
         "positive": len(positive),
         "reply_rate": len(replied) / contacted if contacted else None,
@@ -538,12 +586,69 @@ def today(session, business, moment: Optional[datetime] = None) -> dict:
                         "steps": status["steps"],
                         "own_limit": int(box["daily_cap"] or 20)})
     room, campaigns = outreach_research._today_room(session, business, moment)
-    waiting = int(session.execute(text(
-        "SELECT count(*) FROM aria_actions WHERE business_id = :b AND action_type = 'send_outreach' "
-        "AND status = 'proposed' AND expires_at > :at"), {"b": bid, "at": send.now()}).scalar() or 0)
+    session.rollback()
+    from services import aria_actions, outreach_limits
+    # OUT-30 A1: only a card a person can approve is "waiting for you"; the ones Aria is sending are counted apart.
+    kinds, cache = {"owner": 0, "automatic": 0}, {}
+    for (payload,) in session.execute(text(
+            "SELECT payload FROM aria_actions WHERE business_id = :b AND action_type = 'send_outreach' "
+            "AND status = 'proposed' AND expires_at > :at"), {"b": bid, "at": send.now()}).fetchall():
+        kind = outreach_autopilot.kind_of(session, business, send.loads(payload) or {}, cache)
+        if kind in kinds:
+            kinds[kind] += 1
     session.rollback()
     autosend = outreach_autopilot.status_business(session, business)
-    return {"as_of": moment.isoformat(), "inboxes": inboxes, "sent_today": sum(sent.values()),
+    limits = outreach_limits.today(session, business, moment)
+    by_box = {i["mailbox_id"]: i for i in limits["inboxes"]}
+    for box in inboxes:                                      # the one limit per inbox (OUT-30 D1)
+        shown = by_box.get(box["mailbox_id"]) or {}
+        box.update(state=shown.get("state"), headroom=shown.get("headroom", 0), next_step=shown.get("next_step"),
+                   limit=shown.get("cold_limit", box["limit"]), binding_word=shown.get("binding"))
+    shared = counts(session, business, "today", moment)
+    plan_all = outreach_autopilot.plan(session, business, moment, limit=None) if autosend["on"] or \
+        autosend["campaign_grants"] else []
+    shown_now = plan_all[:COMING_UP_SHOWN]
+    rest = plan_all[COMING_UP_SHOWN:]
+    coming = {"items": shown_now, "more_today": sum(1 for i in rest if i["when"] == "today"),
+              "waiting": sum(1 for i in rest if i["when"] == "waiting")}
+    return {"as_of": moment.isoformat(), "inboxes": inboxes, "sent_today": shared["emails_sent"],
+            "automatic_today": shared["automatic"], "replies_you_sent_today": shared["replies_you_sent"],
             "replies_today": replies["human"], "bounces_today": replies["bounces"],
-            "waiting_for_you": waiting, "room_left_today": outreach_research.left_today(room, campaigns),
-            "autosend": {k: autosend[k] for k in ("on", "valid", "offer", "needed", "earned", "campaign_grants")}}
+            "waiting_for_you": kinds["owner"], "being_sent_automatically": kinds["automatic"],
+            "room_left_today": outreach_research.left_today(room, campaigns),
+            "autosend": {k: autosend[k] for k in ("on", "valid", "offer", "needed", "earned", "campaign_grants")},
+            "limits": limits, "coming_up": coming,
+            "timeline": _timeline(session, bid, shared, replies, inboxes, moment, local)}
+
+
+COMING_UP_SHOWN = 10
+
+
+def _timeline(session, bid: str, shared: dict, replies: dict, inboxes: list, moment: datetime, local) -> list:
+    """Today, from stored rows only: nothing estimated, nothing parsed out of prose."""
+    day = local.date().isoformat()
+    lines = []
+    if shared["emails_sent"]:
+        lines.append({"kind": "sent", "at": None, "count": shared["emails_sent"],
+                      "automatic": shared["automatic"],
+                      "text": f"{_plural(shared['emails_sent'], 'email', 'emails')} sent"
+                              + (f", {shared['automatic']} of them automatically" if shared["automatic"] else "")})
+    for box in inboxes:
+        for step in box.get("steps") or []:
+            when = _parse(step.get("at"))
+            if when and when.astimezone(_london()).date().isoformat() == day:
+                lines.append({"kind": "warmup", "at": step.get("at"), "mailbox_id": box["mailbox_id"],
+                              "text": f"{box.get('address') or 'An inbox'} stepped up to {step.get('to')} emails a day"})
+    if replies["human"]:
+        lines.append({"kind": "replies", "at": None, "count": replies["human"],
+                      "text": f"{_plural(replies['human'], 'reply', 'replies')} received"})
+    cfg = _doc(session, bid).get("outreach_research") or {}
+    written = _parse(cfg.get("last_summary_at"))
+    if written is not None and written.astimezone(_london()).date().isoformat() == day and cfg.get("summary"):
+        lines.append({"kind": "research", "at": cfg.get("last_summary_at"),
+                      "text": f"Latest research ({written.astimezone(_london()).strftime('%H:%M')}): {cfg['summary']}"})
+    elif cfg.get("last_run") == day:
+        lines.append({"kind": "research", "at": None, "text": "Research started today; no results recorded yet"})
+    else:
+        lines.append({"kind": "research", "at": None, "text": "No research today"})
+    return lines
