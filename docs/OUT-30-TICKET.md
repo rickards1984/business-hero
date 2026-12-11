@@ -82,6 +82,13 @@ It lists every outreach card of the last 14 days, not only open ones, so strande
 - **D3. "Coming up".** Recommended: the emails due today in the order they will go (company, role, which email of the 3), at most 10 shown, then "N more due today" and "N waiting for the next weekday". **No clock times** except the next automatic send ("next in about 2 min"), which is real (the pace). Names on tap, not in the list (phones get looked over).
 - **D4. Colour.** Recommended: the login page's blue→indigo as the accent; green = sent/healthy, amber = waiting/held, red = failed/opted out; numbers in large type. No new palette.
 
+### Mike's decisions (11 Dec 2026)
+
+- **D1 agreed.** But "Let the inbox decide" may not be clear to a typical user. Builder's wording (for Mike's test review): the button reads **"Remove this campaign's limit"**, with one line under it that says, using live numbers, *"This campaign is limited to 5 emails a day. Remove the limit and it sends as many as ops@ allows today (10 now, rising as the inbox warms up)."* An **ⓘ** beside it **opens on tap** (hover doesn't exist on phones) and explains the inbox warm-up in two sentences. The same pattern (plain button, one live sentence, tap-to-open ⓘ) is used for every limit on the Daily limits screen.
+- **D2 agreed across the board.**
+- **D3 agreed.**
+- **D4 agreed.** And: "take a lot of inspiration from HubSpot / Pipedrive and others for the user-friendly UI" (B7).
+
 ## Part A (RED, tests first)
 
 **A1. A person is never offered a card they can't approve, and no card is left stranded.**
@@ -123,7 +130,7 @@ Truthiness vs presence: `invalid` uses **key presence** for `authority_snapshot`
   - (c) two inboxes of one brand, all sending: admitted == min(brand `allowance_left`, Σ inbox achievable), where an inbox's achievable = min(its `headroom`, Σ its campaign headrooms). E.g. brand 20 left, two inboxes at warm-up 5 → **10**, not 20; brand 8 left, two inboxes at 10 → 8.
   - A `reserved` and an `unknown` event already today reduce every level; an open card does not (cards are not usage). In each non-`sending` `state`, the path admits 0 and `headroom` is reported as 0.
 - `left = 0` alone never means "done for today": the screen uses `state`.
-- **Campaign cap one-tap: `PUT /outreach/campaigns/{id}/daily-cap {"daily_cap": 1..20}`**, modelled on `outreach_manage.mailbox_cap`: `start()` (active owner, entitlement, the business row locked FOR UPDATE, the same lock admission takes), then the campaign row FOR UPDATE, update **`daily_cap` only**. No pause, no version bump, no change to its sequence, first-batch review, grants or cards. Raising calls `growth()` as `mailbox_cap` does. "Let the inbox decide" sends 20 (the existing value that follows the boost; no null, no migration). Lowering is the same call with a smaller number.
+- **Campaign cap one-tap: `PUT /outreach/campaigns/{id}/daily-cap {"daily_cap": 1..20}`**, modelled on `outreach_manage.mailbox_cap`: `start()` (active owner, entitlement, the business row locked FOR UPDATE, the same lock admission takes), then the campaign row FOR UPDATE, update **`daily_cap` only**. No pause, no version bump, no change to its sequence, first-batch review, grants or cards. Raising calls `growth()` as `mailbox_cap` does. "Remove this campaign's limit" sends 20 (the existing value that follows the boost; no null, no migration). Lowering is the same call with a smaller number.
 - In-flight sends need no refusal: an admission already made keeps its reservation; the next admission reads the new cap under the same business lock. Test: an admission paused holding the business lock → the cap change waits on it (blocked_by) → after it commits, the next admission uses the new cap.
 - Refused: staff or admin (403), a former owner (403), another business's campaign (404), a value outside 1–20 or not an integer (422; the existing `strict=True` pattern), a missing body (422).
 - **No 30/40 fields in this ticket.** Copy fixed instead: "1–20. Above 20 comes with the boost, when Aria offers it." (Storing an owner maximum above 20 needs its own decision: `follow()` treats ≥ 20 as "follow the boost".) "up to40" → "up to 40".
@@ -152,6 +159,8 @@ Truthiness vs presence: `invalid` uses **key presence** for `authority_snapshot`
 **B4. Settings in sections**, each collapsed with a one-line summary: Automatic sending · Daily limits (A2's one table) · Mailboxes · Research and budget · Hunter · What Aria knows · CC and opt-outs · Advanced (business/brand ceilings, change mailbox, Pause all repeated). Pause all stays at the top of every tab.
 
 **B6. Phone first.** Every Outreach screen works at 375 px wide with no sideways scroll: the Today strip stacks, tables become cards, Settings sections are full-width accordions, tap targets at least 44 px. Checked at 375 and 1280 px.
+
+**B7. Patterns from the best CRMs** (inspiration, not copies: no names, logos, layouts lifted wholesale). Borrow what HubSpot, Pipedrive and similar tools make easy: a row of KPI tiles with a small trend at the top; the pipeline as stage columns with counts (Pipedrive-style), tap a stage to see the people; a single **activity timeline** per prospect (emails, replies, opt-outs, notes) and for today; sequences shown as steps with per-step sent/replied rates; empty states that say what to do next; one primary action per screen; filters as chips. Each borrowed pattern is listed in the build notes with the screen it serves.
 
 **B5. Look and feel.** Same centred width as the rest of the app; D4 colours; real buttons (primary/secondary); skeletons instead of "Loading…"; numbers large, labels small; one accent per card.
 
@@ -199,6 +208,7 @@ A3/A4, counts and today
 Part B, vitest (`cd frontend && npx --no-install vitest run`, part of `./check.sh`):
 - `ApprovalCard` renders Approve only when `can_approve`; each non-owner kind shows its line and no button.
 - Owner screens render no UUID (`/[0-9a-f]{8}-[0-9a-f]{4}-/`) or ISO timestamp (`/\d{4}-\d\d-\d\dT/`) outside "Technical details", for Home, Prospects, Emails, Replies, Opt-outs, Settings and Campaign settings with fixture data.
+- Daily limits: the campaign row shows "Remove this campaign's limit" only when `binding = campaign`, with the live sentence (fixture numbers); the ⓘ opens on click/tap and closes again.
 - Header copy follows the mode; the Today strip shows each `state`'s words, never "done" for paused or unchecked; Settings sections collapsed by default.
 - Phone width: there is no Playwright in this repo, and adding it is out of scope. B6 is checked by the builder's look-only Chrome walkthrough at 375 px and 1280 px of every Outreach screen (screenshots kept locally, listed in Completion evidence).
 
@@ -217,7 +227,7 @@ Part B, vitest (`cd frontend && npx --no-install vitest run`, part of `./check.s
 - Packet drafted 11 Dec 2026 (Claude).
 - Codex packet review 1: CHANGES REQUESTED (`audits/OUT-30-CODEX-PACKET-REVIEW-1.md`); answered in this revision (table below).
 - Codex packet review 2: CHANGES REQUESTED, three P2s (`audits/OUT-30-CODEX-PACKET-REVIEW-2.md`), answered below.
-- Codex packet review 3: CHANGES REQUESTED, two P2s on the limits oracle (`audits/OUT-30-CODEX-PACKET-REVIEW-3.md`); answered below. **Three packet cycles used: Mike decides** whether Codex checks this answer (a 4th) before the decisions D1–D4 and tests.
+- Codex packet review 3: CHANGES REQUESTED, two P2s on the limits oracle (`audits/OUT-30-CODEX-PACKET-REVIEW-3.md`); answered below. Three packet cycles used; **Mike agreed a 4th Codex check** and decided D1–D4 (11 Dec 2026, above).
 
 ### Codex packet review 1: where each finding is answered
 
