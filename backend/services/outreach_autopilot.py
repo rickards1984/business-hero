@@ -304,7 +304,7 @@ def _reserve_pace(session, bid: str, moment: datetime, gap: timedelta):
         return None, f"Next automatic email in about {minutes} minute(s)"
     token = _uuid.uuid4().hex
     kept = {"last_claim_at": current["last_claim_at"]} if current.get("last_claim_at") else {}
-    doc[PACE_KEY] = {**kept, "next_at": (moment + gap).isoformat(), "token": token}
+    doc[PACE_KEY] = {**kept, "next_at": (moment + gap).isoformat(), "token": token, "reserved_at": moment.isoformat()}
     setup._save_settings_doc(session, bid, doc)
     session.commit()
     return token, current
@@ -397,9 +397,13 @@ def clear_stranded(session, business, moment: Optional[datetime] = None, *, spar
         # between propose and approve. Its approve re-reads the permission under lock and
         # refuses if it is off (then send_next dismisses the card itself), or sends if it
         # was switched back on at once. The next run's sweep clears it if the attempt died.
-        slot = _parse((setup._settings_doc(session, bid).get(PACE_KEY) or {}).get("next_at"))
+        pace = setup._settings_doc(session, bid).get(PACE_KEY) or {}
         session.rollback()
-        if slot is not None and moment < slot:
+        slot, reserved, claimed = _parse(pace.get("next_at")), _parse(pace.get("reserved_at")), _parse(pace.get("last_claim_at"))
+        # In flight = a slot reserved and not yet claimed. An ordinary cooldown after a send (its claim
+        # is recorded at or after its reservation) is not in flight: its cards are cleared.
+        if slot is not None and moment < slot and pace.get("token") and (
+                reserved is None or claimed is None or claimed < reserved):
             return []
     found = session.execute(text(
         "SELECT id, payload, created_at FROM aria_actions WHERE business_id = :b "
@@ -479,7 +483,12 @@ def campaign_ids(session, bid: str, doc: dict) -> list:
                 {"b": str(bid)}):
             grants.setdefault(str(cid), {})
         session.rollback()
-    return sorted(grants)
+    # The shared selection only ever offers a campaign that can send (ready or running), whichever
+    # kind of permission it holds: a paused campaign keeping an old grant is not selected.
+    live = {str(cid) for (cid,) in session.execute(text(
+        "SELECT id FROM outreach_campaigns WHERE business_id = :b AND status IN ('ready', 'running')"), {"b": str(bid)})}
+    session.rollback()
+    return sorted(cid for cid in grants if cid in live)
 
 
 def send_next(session, business, campaign_id, *, moment: Optional[datetime] = None,

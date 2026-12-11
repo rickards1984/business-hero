@@ -466,6 +466,19 @@ def outreach_today(context=Depends(get_user_business_context), session: Session 
     return outreach_dashboard.today(session, business)
 
 
+@router.get("/today/coming-up/{enrolment_id}")
+def outreach_coming_up_detail(enrolment_id: str, context=Depends(get_user_business_context), session: Session = Depends(get_session)):
+    """OUT-30 A4/D3: names on tap, for one row of Coming up (same access as /today)."""
+    from services import outreach_dashboard
+    business = auth._load_business(session, context["business_id"])
+    auth.assert_feature_access(business, "outreach")
+    try:
+        return outreach_dashboard.coming_up_detail(session, business, enrolment_id, setup.now())
+    except ActionRefused as exc:
+        session.rollback()
+        raise HTTPException(exc.status_code, exc.detail) from None
+
+
 @public_router.get("/p/outreach-privacy/{brand_id}", response_class=HTMLResponse)
 @limiter.limit("60/minute")   # public and unauthenticated (Codex OUT-15 review 1)
 def public_notice(request: Request, brand_id: str, session: Session = Depends(get_session)):

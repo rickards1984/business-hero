@@ -120,11 +120,10 @@ def counts(session, business, period: str, moment: Optional[datetime] = None, br
     brand = None if brand_id in (None, "", "all") else str(brand_id)
     first, emails, replies, automatic = {}, 0, 0, 0
     for m in session.execute(text(
-            "SELECT m.prospect_id, m.kind, coalesce(m.accepted_at, m.created_at) AS accepted_at, "
-            "m.authority_snapshot, c.brand_id "
+            "SELECT m.prospect_id, m.kind, m.accepted_at, m.authority_snapshot, c.brand_id "
             "FROM outreach_messages m LEFT JOIN outreach_campaigns c "
             "ON c.business_id = m.business_id AND c.id = m.campaign_id "
-            "WHERE m.business_id = :b AND m.direction = 'outbound' AND (m.origin IS NULL OR m.origin = 'live') AND m.state = 'accepted'"),
+            "WHERE m.business_id = :b AND m.direction = 'outbound' AND m.origin = 'live' AND m.state = 'accepted'"),
             {"b": bid}).mappings():
         if brand is not None and str(m["brand_id"]) != brand:
             continue
@@ -335,7 +334,7 @@ def _plural(n: int, one: str, many: str) -> str:
 
 def _summary(period: str, results: dict, needs: dict) -> str:
     """Aria's one sentence, from the numbers alone (no AI call, no cost)."""
-    when = {"week": "this week", "month": "this month", "all": "so far"}[period]
+    when = {"today": "today", "week": "this week", "month": "this month", "all": "so far"}[period]
     parts = [f"{_plural(results['contacted'], 'person', 'people')} contacted {when}"]
     if results["contacted"]:
         parts.append(f"{results['replied']} replied")
@@ -563,12 +562,13 @@ def today(session, business, moment: Optional[datetime] = None) -> dict:
     day = local.date().isoformat()
     start = datetime(local.year, local.month, local.day, tzinfo=_london())
     sent = {}
-    for mailbox, n in session.execute(text(
-            "SELECT u.mailbox_id, count(*) FROM outreach_usage_events u JOIN outreach_messages m "
-            "ON m.business_id = u.business_id AND m.id = u.message_id WHERE u.business_id = :b "
-            "AND u.local_send_date = :d AND u.state = 'committed' AND (m.kind IS NULL OR m.kind <> 'bespoke') "
-            "GROUP BY u.mailbox_id"), {"b": bid, "d": day}):
-        sent[str(mailbox)] = int(n)
+    for mailbox, accepted in session.execute(text(
+            "SELECT m.mailbox_id, m.accepted_at FROM outreach_messages m WHERE m.business_id = :b AND m.direction = 'outbound' "
+            "AND m.origin = 'live' AND m.state = 'accepted' AND m.accepted_at IS NOT NULL "
+            "AND (m.kind IS NULL OR m.kind <> 'bespoke')"), {"b": bid}).fetchall():
+        when = send._parse(accepted)       # D2: the provider's acceptance, by UK date (as counts() does)
+        if when is not None and start <= when <= moment:
+            sent[str(mailbox)] = sent.get(str(mailbox), 0) + 1
     replies = {"human": 0, "bounces": 0}
     for (category, received) in session.execute(text(
             "SELECT category, received_at FROM outreach_replies WHERE business_id = :b"), {"b": bid}):
@@ -636,6 +636,40 @@ def today(session, business, moment: Optional[datetime] = None) -> dict:
 
 
 COMING_UP_SHOWN = 10
+
+
+def coming_up_detail(session, business, enrolment_id, moment: Optional[datetime] = None) -> dict:
+    """OUT-30 A4/D3 "names on tap": who one Coming up row is. Tenant-scoped (another business's or an
+    unknown enrolment is a 404) and retention-aware: past the person's retention date, or their unsent
+    first-email deadline, every personal field is None and `details_withheld` is True."""
+    import uuid as _uuid
+    from services import outreach_erasure
+    moment = moment or now()
+    bid = str(business.id)
+    try:
+        _uuid.UUID(str(enrolment_id))
+    except ValueError:
+        refuse(404, "Not found.")
+    found = send.rows(session, "outreach_enrolments", bid, "AND id = :e", {"e": str(enrolment_id)})
+    if not found:
+        session.rollback()
+        refuse(404, "Not found.")
+    e = found[0]
+    people = send.rows(session, "outreach_prospects", bid, "AND id = :p", {"p": str(e["prospect_id"])})
+    if not people:
+        session.rollback()
+        refuse(404, "Not found.")
+    p = people[0]
+    due = _parse(p.get("retention_due_at"))
+    contacted = outreach_erasure.contacted_ids(session, bid, [str(p["id"])])
+    never = not p.get("notice_provided_at") and str(p["id"]) not in contacted
+    deadline = outreach_erasure.deadline(p) if p.get("captured_at") else None
+    withheld = (due is not None and due <= moment) or (never and deadline is not None and deadline <= moment)
+    session.rollback()
+    keep = (lambda v: None) if withheld else (lambda v: v)
+    return {"enrolment_id": str(e["id"]), "campaign_id": str(e["campaign_id"]), "step": int(e["next_step"]) + 1,
+            "company": keep(p.get("company")), "role": keep(p.get("role")), "name": keep(p.get("name")),
+            "email": keep(p.get("email")), "details_withheld": bool(withheld)}
 
 
 def _timeline(session, bid: str, shared: dict, replies: dict, inboxes: list, moment: datetime, local) -> list:

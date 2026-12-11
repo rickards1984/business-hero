@@ -7,6 +7,7 @@ import OutreachReplyCard from '@/components/OutreachReplyCard';
 import { apiRequest } from '@/lib/queryClient';
 import { pastWithholdAt, useClockTick, WITHHELD_TEXT } from '@/lib/outreachWithhold';
 import { useAssistantName } from '@/hooks/useAssistantName';
+import { formatWhen } from '@/lib/ownerFields';
 
 /**
  * NS-B10 — one of Aria's drafts, awaiting the owner's tap.
@@ -232,7 +233,7 @@ export default function ApprovalCard({ proposal, onChanged }: { proposal: Propos
               {card.action_type === 'reply_outreach' && <>
                 {me?.id && p.reply_id && <OutreachReplyCard businessId={me.id} reply={{ id: p.reply_id, mailbox_id: p.mailbox_id, resolution: 'resolved' }} />}
                 {(p.knowledge || []).map((fact: Record<string, any>) => <Box key={fact.id}>
-                  <Typography>{fact.topic} · version {fact.version} · review due {fact.review_due_at}</Typography>
+                  <Typography>{fact.topic} · review due {formatWhen(fact.review_due_at).split(', ')[0]}</Typography>
                   <Typography sx={{ whiteSpace: 'pre-wrap' }}>{fact.answer}</Typography><Typography>Source: {fact.source_reference}</Typography>
                 </Box>)}
               </>}

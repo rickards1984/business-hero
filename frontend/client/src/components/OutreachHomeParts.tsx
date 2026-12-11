@@ -35,6 +35,19 @@ function Draft({ businessId, campaignId, step }: { businessId: string; campaignI
   </Box>;
 }
 
+/** One row, opened: who it is (names on tap, from the server's retention-aware detail) and the wording. */
+function RowDetail({ businessId, enrolmentId, campaignId, step }: { businessId: string; enrolmentId: string; campaignId: string; step: number }) {
+  const who = useOutreachData(businessId, `setup/today/coming-up/${enrolmentId}`);
+  const person = who.data as unknown as OutreachRecord | undefined;
+  return <Stack spacing={1}>
+    {who.isLoading ? <CardSkeleton rows={1} label="Loading who this is" />
+      : person?.details_withheld ? <Typography variant="body2">This person's details are withheld, so the email can't be shown.</Typography>
+        : person ? <Typography variant="body2"><strong>{person.name || 'Name not recorded'}</strong>{person.email ? ` · ${person.email}` : ''}</Typography>
+          : <Typography variant="body2" color="text.secondary">Who this is isn't available just now.</Typography>}
+    {!person?.details_withheld && <Draft businessId={businessId} campaignId={campaignId} step={step} />}
+  </Stack>;
+}
+
 export function ComingUp({ businessId, today }: { businessId: string; today: OutreachRecord }) {
   const up = today.coming_up as { items: OutreachRecord[]; more_today: number; waiting: number } | undefined;
   const [open, setOpen] = useState('');
@@ -60,7 +73,7 @@ export function ComingUp({ businessId, today }: { businessId: string; today: Out
                 <Button size="small" sx={{ minHeight: 44 }} onClick={() => setOpen(open === id ? '' : id)}>{open === id ? 'Hide the email' : 'See the email'}</Button>
               </Stack>
               {i.when === 'waiting' && i.reason && <Typography variant="body2" sx={{ mt: 0.5 }}>{String(i.reason).replace(/^./, c => c.toUpperCase())}</Typography>}
-              {open === id && <Box sx={{ mt: 1 }}><Draft businessId={businessId} campaignId={String(i.campaign_id)} step={Number(i.step)} /></Box>}
+              {open === id && <Box sx={{ mt: 1 }}><RowDetail businessId={businessId} enrolmentId={id} campaignId={String(i.campaign_id)} step={Number(i.step)} /></Box>}
             </Paper>;
           })}
           {(up.more_today > 0 || up.waiting > 0) && <Typography variant="body2" color="text.secondary">

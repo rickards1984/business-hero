@@ -124,12 +124,11 @@ def today(session, business, moment: Optional[datetime] = None) -> dict:
         if brand_day is not None:
             terms += [("brand_day", brand_day), ("brand_month", brand_month)]
         binding_term, headroom = min(terms, key=lambda t: t[1])    # a tie keeps the earlier (the inbox's own) term
-        if binding_term == "cap":
-            _, why = outreach_warmup.limit_and_reason(box, health, boost)
-            binding = {"your limit": "owner_inbox", "provider": "provider"}.get(
-                why, "boost" if stage == 20 and boost in (30, 40, 50) else "warmup")
-        else:
-            binding = binding_term
+        _, why = outreach_warmup.limit_and_reason(box, health, boost)
+        cap_binding = {"your limit": "owner_inbox", "provider": "provider"}.get(
+            why, "boost" if stage == 20 and boost in (30, 40, 50) else "warmup")
+        binding = cap_binding if binding_term == "cap" else binding_term
+        own_room, own_binding = (cap_room, cap_binding) if cap_room <= ceiling_room else (ceiling_room, "ceiling")
         # ---- what stops it sending at all right now (the order the owner reads it in)
         if settings.get("pause_all") or not box["enabled"] or box.get("pause_reason"):
             state = "paused"
@@ -149,7 +148,8 @@ def today(session, business, moment: Optional[datetime] = None) -> dict:
                      headroom=max(0, headroom) if state == "sending" else 0, state=state, binding=binding,
                      stage=stage, next_step=_next_step(box, stage, boost, int(usage[0]["accepted"] or 0) if usage else 0),
                      boost=boost, provider_limit=outreach_boost.provider_limit(health),
-                     own_limit=int(box.get("daily_cap") or 20), cold_room=cap_room, ceiling_room=ceiling_room)
+                     own_limit=int(box.get("daily_cap") or 20), cold_room=cap_room, ceiling_room=ceiling_room,
+                     inbox_room=own_room, inbox_binding=own_binding)
         session.rollback()
         out_inboxes.append(entry)
         by_inbox[mailbox_id] = entry
@@ -164,9 +164,15 @@ def today(session, business, moment: Optional[datetime] = None) -> dict:
         used = metering.cold_counts(session, bid, campaign_id=str(c["id"]), local=local)["campaign"]
         session.rollback()
         room = max(0, limit - used)
-        inbox_room = box.get("headroom", 0)
-        binding = "campaign" if room <= inbox_room and box.get("state") == "sending" else box.get("binding")
+        # This campaign's own brand's allowance, never another brand's on a shared inbox (admission's).
+        day_left, month_left = brand_left.get(brand_id, (0, 0))
+        if box.get("state") == "sending":
+            terms = [("campaign", room), (box.get("inbox_binding"), box.get("inbox_room", 0)),
+                     ("brand_day", day_left), ("brand_month", month_left)]
+            binding, headroom = min(terms, key=lambda t: t[1])      # a tie keeps the earlier term
+        else:
+            binding, headroom = box.get("binding"), 0
         out_campaigns.append({"campaign_id": str(c["id"]), "name": c.get("name"), "status": c.get("status"),
                               "mailbox_id": mailbox_id, "brand_id": brand_id, "limit": limit, "used": used,
-                              "headroom": min(room, inbox_room), "binding": binding})
+                              "headroom": max(0, headroom), "binding": binding})
     return {"as_of": moment.isoformat(), "brands": out_brands, "inboxes": out_inboxes, "campaigns": out_campaigns}
