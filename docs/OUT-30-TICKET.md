@@ -2,6 +2,12 @@
 
 **Tier:** Part A is **RED** (automatic sending, sending limits). Part B is AMBER (UI). Part C is a dependency note only. **Builder:** Claude (tests: Opus; implementation: Sonnet). **Reviewer:** Codex. **Tests first** for Part A; Mike reviews the failing tests before any implementation.
 
+**Outcome:** the owner sees what outreach did today and will do next, one daily limit per inbox, and never an Approve button that can't work.
+**Dependencies:** OUT-29 (merged). Part C needs MSG-1c.
+**Affected systems:** backend (`outreach_autopilot`, `aria_actions` list/get and messages, new `outreach_limits`, `outreach_dashboard`, `home_summary`, `outreach_manage` + router for the cap PUT); frontend (`ApprovalCard`, `OutreachPage`, `OutreachDashboard`, `OutreachToday`, settings and campaign-settings components, a shared owner-field formatter); DB: no schema change; third parties: none new.
+**Non-goals:** no change to who may approve, to admission rules or limits' values, to the warm-up or boost rules, to reply handling; no migration.
+**Branch:** `ticket/OUT-30-outreach-today`. **Budget band:** L (1–2 days; Part A tests ~half). **Max repair cycles:** 3 per review gate, then Mike.
+
 **North Star:** P2/P3 (Aria proactive: shows what she did and will do, stays quiet otherwise), P4 (consent: automatic sending only under the owner's standing yes; replies never automatic). Builds on OUT-29 (merged, PR #129).
 
 **No migration expected. No production SQL by agents**: the one diagnostic query below is for Mike to run.
@@ -30,17 +36,19 @@ Screenshots and notes are local only (`~/Documents/BH-walkthrough-2026-12-11/`),
 | Owner's inbox limit | Settings, per mailbox | 20 ("no extra limit") |
 | **Campaign daily limit** | Emails → "Campaign settings" modal only | **5** |
 
-OUT-29 A2 stopped *new* campaigns getting 5 (`outreach_setup.py:1153`) and added "Let the warm-up decide (20)" for **inboxes**, but deliberately left existing rows alone. The MSC campaign was created before OUT-29 with `daily_cap = 5`, and nothing offers to lift it. So the dashboard's "ops@: 5 of 10 sent today" really means "finished for today", and nothing says so.
+OUT-29 A2 stopped *new* campaigns getting 5 (`outreach_setup.py:1153`) and added "Let the warm-up decide (20)" for **inboxes**, but deliberately left existing rows alone. The MSC campaign was created before OUT-29 with `daily_cap = 5` (shown in its settings modal). The owner can raise it there, but only through the general campaign edit, which pauses the campaign, bumps its version and clears its first-batch review (`outreach_manage.edit_campaign:72`). Nothing explains that it is the binding limit.
+- "Business daily cap" and "brand ceiling" are **one setting**: `metering._cold_limits` applies `business_daily_cap` per brand (OUT-18). The screen shows it twice under two names. So the dashboard's "ops@: 5 of 10 sent today" really means "finished for today", and nothing says so.
 - Settings copy says "after that you can choose 30 or 40", but every limit field accepts 1–20; Research says "up to40" (missing space).
 
 **F2. The counts disagree.** Aria home: "In the last week I sent 5 outreach emails automatically". Outreach Results, this week: 15 emails sent, 1 person contacted. Pipeline: 26 contacted. Each may be right for its own definition (automatic only / provider-accepted / first email in period / furthest stage), but the owner sees four numbers for one question.
 
 **F3. The header says manual while automatic sending is on.** Every outreach tab: "Aria prepares; you decide. Every email needs your individual approval." Settings, same page: "Automatic sending: On".
 
-**F4. The Approve error (code reading; no card was showing at walkthrough time).** With automatic sending on, `outreach_autopilot` (`run_due`, ~line 392) **proposes** a `send_outreach` card with `automation=MARKER` and then immediately **approves it itself** (`user_id=None`). If that approve raises, the card is dismissed. But if it returns a status other than done/executing, or the process stops between propose and approve, **the card stays `proposed`**. The owner's Home and Outreach "Needs you" list it with an Approve button. A human tap reaches `aria_actions.approve` (~line 769), where `payload.automation and not automatic` → 403 "Outreach is sent only when the owner approves it." The refusal is correct (an automation card must not be approved by a person under the automation's authority), but the card should never have been offered to a person.
-- Other refusals with the same message: cards with `raised_by` (raised by a staff member under an owner's permission) or `authority_snapshot`.
+**F4. The Approve error (code reading; no card was showing at walkthrough time).** With automatic sending on, `outreach_autopilot.send_next` (called by `run_due`, ~line 392) reserves a pace token, **proposes** a `send_outreach` card with `automation=MARKER`, then **approves it itself** (`user_id=None`). If that approve raises `ActionRefused`, the card is dismissed. Any **other** exception (a crash, a lost connection, a deploy mid-loop) leaves the card `proposed` (Codex packet review 1). A returned `failed` is already terminal and `executing` covers an unknown provider outcome; neither leaves a card proposed. The shared `ApprovalCard` (Home, Outreach campaign settings, Assistant chat, Realtime Voice) shows Approve on any proposed card. A human tap reaches `aria_actions.approve` (~line 769): `payload.automation and not automatic` → 403 "Outreach is sent only when the owner approves it." The refusal is right; offering the button was wrong. The stranded card also blocks its enrolment (`outreach_send._OPEN`) until it expires.
+- `propose` refuses a `send_outreach` card with `raised_by`, or with an automation marker not backed by a valid grant, so the other payloads the 403 names (`raised_by`, `authority_snapshot`) should not exist for outreach; any that do are legacy or invalid, and are neither the owner's nor Aria's to send.
+- Outreach "Needs you" shows an approval **count** linking to Home, not buttons. Aria's `list_aria_actions` tool reports history; it calls a proposed card "awaiting owner approval", which is wrong for an automation card.
 
-**F5. Nothing about today on the Outreach page.** No "sent today", no next send time, no queue of who's next, no sign of research or follow-ups running. Today's numbers exist only in the Aria home card. Research activity is one "Latest:" line deep in Settings.
+**F5. Nothing about today on the Outreach page.** No "sent today", no next send time, no queue of who's next, no follow-ups due. Today's numbers exist only in the Aria home card (`OutreachToday`). Research shows as a spend line on Home (`ResearchSummary`) and a "Latest:" line in Settings; neither says what the scouts did today.
 
 **F6. Developer noise on owner screens.** Raw UUIDs (`id`, `brand id`, `mailbox id`, `prospect id`, the first mailbox listed by UUID instead of its address), ISO timestamps (`2026-11-18T15:59:58+00:00`), booleans (`pause all: false`), "Unknown / unavailable", "retention policy version: 1", "sequence version". Replies: "Outreach reply · unknown", "Confidence: 0". Seen on Prospects, Replies, Opt-outs, Settings, Knowledge and Campaign settings.
 
@@ -48,46 +56,76 @@ OUT-29 A2 stopped *new* campaigns getting 5 (`outreach_setup.py:1153`) and added
 
 ## Diagnostic for Mike (read-only; run in the Supabase SQL editor, not by an agent)
 
+Step 1, find MSC's business id: `SELECT id, name FROM businesses WHERE name ILIKE 'Multi Skilled%';` (expect one row). Step 2, paste it below:
+
 ```sql
--- Open outreach cards for MSC and why a person can or can't approve them
-SELECT a.id, a.status, a.created_at,
-       a.payload->>'automation'          AS automation,
-       a.payload->>'raised_by'           AS raised_by,
-       (a.payload ? 'authority_snapshot') AS has_authority_snapshot,
-       a.payload->>'campaign_id'          AS campaign_id
+SELECT a.id, a.business_id, a.status, a.created_at, a.expires_at, a.updated_at,
+       a.payload->'automation'                AS automation,
+       a.payload->'raised_by'                 AS raised_by,
+       a.payload->'authority_snapshot'        AS authority_snapshot,
+       a.payload->>'campaign_id'              AS campaign_id,
+       a.payload->>'enrolment_id'             AS enrolment_id
 FROM aria_actions a
-JOIN businesses b ON b.id = a.business_id
-WHERE b.name ILIKE 'Multi Skilled%'
+WHERE a.business_id = '<MSC business id>'
   AND a.action_type = 'send_outreach'
-  AND a.status = 'proposed'
+  AND a.created_at > now() - interval '14 days'
 ORDER BY a.created_at DESC
-LIMIT 50;
+LIMIT 100;
 ```
 
-Confirms which of F4's paths produced the cards Mike saw. The tests below cover every path either way.
+It lists every outreach card of the last 14 days, not only open ones, so stranded-then-expired or dismissed automation cards show too. It cannot prove *why* a card was stranded (no exception is stored); the tests cover every path either way.
 
 ## Decisions for Mike
 
-- **D1. The campaign limit.** Recommended: **a campaign has no limit of its own by default**; the owner sees **one number per inbox** ("ops@ sends up to 10 today: warm-up step 2 of 3") and may set "my limit for this inbox". The brand and business limits remain as safety ceilings in an Advanced section. Existing campaigns with a cap the wizard set (5) get the same one-tap "Let the warm-up decide" OUT-29 gave inboxes; Mike taps it for MSC. (Alternative: keep per-campaign limits visible on Home. Not recommended: it brings back the muddle.)
-- **D2. One definition of "sent".** Recommended: "sent" = emails the provider accepted, cold and follow-ups together, in UK days; "people contacted" = people whose first email went in the period. Aria home, the Outreach Today strip and Results all use `outreach_dashboard` for both. "Automatically" becomes a detail, not a separate count.
-- **D3. What "about to be sent" shows.** Recommended: the next 10 in order (company, role, which email of the 3, roughly when) and "N more waiting for tomorrow". Names on tap, not in the list (shoulder-surfing on a phone).
+- **D1. Limits the owner sees.** Recommended: **one number per inbox** ("ops@: up to 10 today, warm-up step 2 of 3") plus "my limit for this inbox". The per-brand limit (today shown twice, as "business daily cap" and "brand ceiling") appears once, in an Advanced section. A campaign's own limit is shown only when it is the one binding, with a one-tap **"Let the inbox decide"** that sets it to 20 (A2). Mike taps it for MSC.
+- **D2. What "sent" means, everywhere.** Recommended: "emails sent" = outreach emails (first emails and follow-ups) the provider **accepted**, by the UK date of acceptance; **your replies to people are counted separately** ("replies you sent"), not in "emails sent". "People contacted" = people whose first email was accepted in the period. Periods: **Today** (UK date), **Last 7 days** (today and the six UK dates before it, as Results does now), **This month** (from the 1st, UK), **All time**. Aria home's "in the last week I sent N" changes to this definition ("N, M of them automatically").
+- **D3. "Coming up".** Recommended: the emails due today in the order they will go (company, role, which email of the 3), at most 10 shown, then "N more due today" and "N waiting for the next weekday". **No clock times** except the next automatic send ("next in about 2 min"), which is real (the pace). Names on tap, not in the list (phones get looked over).
 - **D4. Colour.** Recommended: the login page's blue→indigo as the accent; green = sent/healthy, amber = waiting/held, red = failed/opted out; numbers in large type. No new palette.
 
 ## Part A (RED, tests first)
 
-**A1. A person is never offered a card only the automation may approve.**
-- Every list that offers Approve (Home "Needs you", Outreach "Needs you"/approvals count, Aria's own card list, the API that feeds them) excludes `send_outreach` cards that a person can't approve: `automation` set, `raised_by` set, or `authority_snapshot` present. They are counted separately as "queued to send automatically".
-- **Stranded automation cards are cleared.** An automation card still `proposed` more than **10 minutes** after it was raised is dismissed by `outreach_autopilot` (on its next loop, under the card's lock), its pace token released, and the enrolment left due so the next run can take it. Logged once per card.
-- `run_due`: a non-done approve result dismisses the card it raised, as a refusal already does.
-- The 403 in `aria_actions.approve` is unchanged (it's correct); its message becomes: "Aria is sending this one automatically; there's nothing for you to approve." If someone does reach it, the reply says so.
-- Switching automatic sending **off** turns any still-proposed automation cards into ordinary cards only by dismissing them; Aria raises fresh owner cards (OUT-29 A4) on the next run. A card never changes authority in place.
+**A1. A person is never offered a card they can't approve, and no card is left stranded.**
+
+*Who can act on a proposed `send_outreach` card* (one function, `outreach_autopilot.card_kind(payload, grant_valid)`):
+| Kind | Test | Shown to people as | Approve button |
+|---|---|---|---|
+| `owner` | no `automation`, no `raised_by`, no `authority_snapshot` key | as today | yes (owner only, unchanged) |
+| `automatic` | `automation == MARKER` exactly, no `raised_by`, no `authority_snapshot` key, grant still valid | "Aria is sending this automatically" | **no** |
+| `automatic_stopped` | as `automatic` but the grant is no longer valid (switched off, owner left, entitlement lost) | "Automatic sending stopped; Aria will clear this" | no |
+| `invalid` | anything else: `raised_by` set, `authority_snapshot` key present (even empty), an unknown or malformed `automation` value | "This can't be sent; Aria will clear it" | no |
+
+Truthiness vs presence: `invalid` uses **key presence** for `authority_snapshot` (as `prepare_claim` does) and truthiness for `raised_by`. No kind is ever converted into another's authority; `aria_actions.approve`'s checks are unchanged, only its 403 wording becomes kind-specific ("Aria is sending this one automatically: nothing for you to approve" / "Automatic sending was switched off; this card will be cleared" / "This card can't be sent").
+
+*Where:* the cards API (`aria_actions` list and single-card get) returns `kind` and `can_approve`; the shared `ApprovalCard` renders Approve only when `can_approve`, so Home, Outreach campaign settings, Assistant chat and Realtime Voice all follow. A card already on screen re-reads its state before Approve (existing single-card get) and swaps to the new kind. Home's approval count counts only `owner` cards; the others are counted as "N being sent automatically". Aria's `list_aria_actions` says "being sent automatically" instead of "awaiting owner approval" for those kinds.
+
+*Duplicate guards untouched:* `outreach_send._OPEN`, `OPEN_CARD_WHERE` and `open_card_enrolments()` keep counting **every** proposed or executing card, whatever its kind. Hiding a button never frees an enrolment.
+
+*Clearing stranded cards* (`outreach_autopilot.clear_stranded(session, business, moment)`, called at the start of each `run_due` loop per business):
+- Picks this business's `send_outreach` cards with `status = 'proposed'` that are `automatic` and **older than 10 minutes** (created_at ≤ moment − 10 min; exactly 10 minutes counts), or `automatic_stopped` or `invalid` at any age.
+- Clears each through the existing `aria_actions.dismiss`: one conditional `UPDATE … WHERE status = 'proposed'`, no other lock, so it cannot deadlock with approve (which locks business state, then the card). If approval won (the card is `executing`, `done` or `failed`), dismiss returns 409 and the sweep leaves it alone.
+- **Touches nothing else:** no enrolment step or due time, no usage reservation, no dispatch job, no message row, and **no pace change**. The pace token of a stranded attempt is not released; it simply expires (`next_at` is at most 120 s ahead). `last_claim_at` and any newer token are never touched. So a restarted worker needs no memory of its token.
+- One log line per cleared card (card id, kind, age); no prospect data.
+- The enrolment is free again (no open card) and the next `send_next` can take it under all the existing checks.
+
+*In `send_next`:* any exception from the self-approve (not only `ActionRefused`) → if the card is still `proposed`, dismiss it (conditional, as above), release **this attempt's** pace token (the token it holds in hand, as today), and re-raise to the loop's existing error handling. A returned `failed` or `executing` result is left exactly as it is.
+
+*Switching automatic sending off* (OUT-29 `revoke_business` and per-campaign revoke): after the switch commits, still-proposed `automatic` cards of this business become `automatic_stopped` by definition and are dismissed by the same `clear_stranded` call made immediately; Aria raises owner cards on her next run (OUT-29 A4, within today's room). No card changes authority in place.
 
 **A2. One daily limit (per D1).**
-- `outreach_limits.today(session, business, moment)` → per inbox: `limit`, `sent`, `left`, `binding` (`warmup | owner_inbox | campaign | brand | business | provider | paused | check_not_run | weekend`), `next_step` (`{"to": 20, "after": "<date>"}` or the reason it's held), and per campaign whether its own cap binds. One function; Home, Outreach and Aria's tool all read it.
-- Campaign one-tap: `PATCH` campaign `daily_cap: null` → "no limit of its own" (the inbox decides). Owner only. Refused while the campaign is being sent (existing lock). Lowering stays possible.
-- Limit fields: range and copy agree. If boost steps (30/40) are available for an inbox, its field allows them; otherwise 1–20 and the text doesn't promise more.
+- **`outreach_limits.today(session, business, moment)`** → per inbox: `limit`, `used` (reserved + committed + unknown cold usage events for this UK date, as `_cold_limits` counts), `left`, `state` (`sending | done_for_today | paused | check_not_run | check_failed | outside_hours | weekend | not_registered`), `binding` (`warmup | boost | owner_inbox | brand | provider | month`), per campaign on that inbox `{campaign_id, campaign_limit, campaign_used, binds}`, and `next_step` as **conditions, not a date** ("20 a day after 2 more sending days, if the record stays clean"). It reads the same rows and helpers that admission reads (`mailbox_daily_cap`, `_cold_limits`' counts, `follow`), never its own copy of the rules.
+- **Oracle:** for each scenario the test drives real admissions (`reserve_outreach_usage` through the fake provider) until refused; `today().left` before the run must equal the number admitted, and the refusal's message must name `binding`. Shared capacity: two campaigns on one inbox (one campaign's cap must not cap the inbox), two inboxes on one brand (the brand limit is shared), a `reserved` and an `unknown` event already today, an open card (cards are not usage; they don't reduce `left`), the provider ceiling, the monthly allowance, a failed check, paused, weekend, before 7am check, after 17:00.
+- `left = 0` alone never means "done for today": the screen uses `state`.
+- **Campaign cap one-tap: `PUT /outreach/campaigns/{id}/daily-cap {"daily_cap": 1..20}`**, modelled on `outreach_manage.mailbox_cap`: `start()` (active owner, entitlement, the business row locked FOR UPDATE, the same lock admission takes), then the campaign row FOR UPDATE, update **`daily_cap` only**. No pause, no version bump, no change to its sequence, first-batch review, grants or cards. Raising calls `growth()` as `mailbox_cap` does. "Let the inbox decide" sends 20 (the existing value that follows the boost; no null, no migration). Lowering is the same call with a smaller number.
+- In-flight sends need no refusal: an admission already made keeps its reservation; the next admission reads the new cap under the same business lock. Test: an admission paused holding the business lock → the cap change waits on it (blocked_by) → after it commits, the next admission uses the new cap.
+- Refused: staff or admin (403), a former owner (403), another business's campaign (404), a value outside 1–20 or not an integer (422; the existing `strict=True` pattern), a missing body (422).
+- **No 30/40 fields in this ticket.** Copy fixed instead: "1–20. Above 20 comes with the boost, when Aria offers it." (Storing an owner maximum above 20 needs its own decision: `follow()` treats ≥ 20 as "follow the boost".) "up to40" → "up to 40".
 
-**A3. One count of "sent" (per D2).** `outreach_dashboard.build` and the Aria home summary compute "sent" and "contacted" from the same function; Aria's "In the last week I sent N" uses it and says "including N automatically" only as detail.
+**A3. One count of "sent" (per D2).** `outreach_dashboard.counts(session, business, period, moment, brand_id=None)` is the one source; `build()`, the Outreach Today strip, Aria home (`home_summary`, today seven rolling days of automatic actions) and Aria's outreach tool all call it. Tests: accepted timestamp, not claim date, decides the day; 23:59 vs 00:01 UK, both sides of a DST change; a person first emailed before the period with a follow-up inside it (counted in sent, not contacted); imported, failed and unknown-outcome messages (not sent); a bespoke reply (in "replies you sent", not "emails sent"); brand filter; another business's messages never counted.
+
+**A4. Grounded "Coming up" and "today" timeline** (`outreach_dashboard.today(session, business, moment)`, tenant-scoped; Aria's outreach tool reads the same):
+- Coming up: this business's active enrolments in `ready` campaigns with `next_due_at` ≤ end of today (UK), not suppressed, no open card, ordered `next_due_at, id`; the first `left` across inboxes are "today", the rest "next weekday". Company and role only; name and email on the detail call.
+- Timeline: today's accepted sends (count, automatic or approved), today's research run from the stored research state (`outreach_research` config `last_run` = today and its `summary`: found / kept / rejected with reasons as stored; only the latest run is stored, so the timeline shows that one), warm-up steps or holds from `outreach_warmup_log` and `outreach_warmup.status()`, replies received. Each line from a stored row; nothing estimated.
+- Tests: another business's rows never appear; a suppressed or opted-out prospect never appears in Coming up; the order matches the order `send_next` actually takes (drive it and compare).
 
 ## Part B (AMBER, UI)
 
@@ -115,19 +153,46 @@ Positive reply → push to Mike's phone messenger with Aria's suggested reply as
 
 ## Tests (written first)
 
-Part A, `backend/tests/test_out30_*.py`, on the OUT-6/OUT-29 harness (fake provider, pinned clock, real `aria_actions`):
-1. An automation card left `proposed` is not in Home's or Outreach's approval list or count; it is in "queued automatically".
-2. Same for a `raised_by` card and an `authority_snapshot` card.
-3. A stranded automation card older than 10 minutes is dismissed on the next autopilot loop, its pace token released, the enrolment still due; younger than 10 minutes, untouched; one log line.
-4. `run_due` with an approve that returns a non-done status dismisses the card it raised.
-5. A person approving an automation card: 403 with the new message; nothing sent.
-6. Switching off: still-proposed automation cards are dismissed; the next run raises owner cards within today's room; no card changes authority.
-7. `outreach_limits.today` names the binding limit for each of: campaign 5, owner inbox limit, warm-up, brand, business, paused, check not run, weekend; `left` never negative.
-8. Campaign `daily_cap: null` by the owner → the inbox decides (sends up to the warm-up limit); by staff → 403; existing explicit caps unchanged by code.
-9. Field ranges: a 30 is refused unless the inbox's boost allows it.
-10. One count: a week with 3 owner-approved and 5 automatic accepted sends → Aria home says 8 (5 automatically), Outreach Results says 8, contacted counts first emails only.
+Part A, `backend/tests/test_out30_*.py`, on the OUT-6/OUT-29 harness (fake provider counting calls, pinned clock, the real `aria_actions` path, Postgres for the lock tests). Every A1 test asserts **provider-call count, enrolment step and due time, usage events, dispatch jobs and the pace record**, not only the card's status.
 
-Part B, Playwright: Outreach Home, Emails and Settings at 375 px have no horizontal scroll (`scrollWidth <= clientWidth`). Part B, vitest: owner screens render no UUID (`/[0-9a-f]{8}-[0-9a-f]{4}-/`) or ISO timestamp (`/\d{4}-\d\d-\d\dT/`) outside "Technical details"; the header copy follows the mode; Today strip shows "Done for today" when `left = 0`; sections collapsed by default.
+A1, kinds and screens
+1. `card_kind` for: owner card; valid automatic; automatic with the grant revoked; owner left; entitlement lost; `raised_by` set; `authority_snapshot` present and empty; present and populated; `automation` an unknown string; `automation` not a string.
+2. The cards API gives `can_approve` true only for `owner`; Home's approval count counts only `owner`; "being sent automatically" counts `automatic`.
+3. Approving each non-owner kind through the API directly (as a stale screen would): 403 with that kind's message; nothing sent; card unchanged.
+4. A card fetched as `owner`, then its campaign's grant turned on and the card replaced: the single-card get reports the new state (no stale Approve).
+5. `open_card_enrolments()` still includes an enrolment whose only open card is `automatic`, `automatic_stopped` or `invalid`.
+
+A1, clearing
+6. `automatic` card 9:59 old → untouched; exactly 10:00 → dismissed; 10:01 → dismissed; one log line each.
+7. `automatic_stopped` and `invalid` cards of any age → dismissed on the next loop.
+8. After clearing, the next `send_next` takes the same enrolment and sends it once (provider calls = 1 overall).
+9. Approval wins first: the card is `executing` (provider outcome unknown) → the sweep leaves it; no second send; usage and job unchanged.
+10. Same with the card `done` and with `failed`.
+11. Clearing wins during the reply search: the sweep dismisses while the approve is between `search` and `prepare` (paused); `prepare` then refuses; provider calls 0; pace token of that attempt released by `send_next`.
+12. Two sweepers at once (two connections): each card dismissed once, the other gets 409, no error.
+13. Pace: a newer pace token and `last_claim_at` written by another attempt survive a sweep unchanged.
+14. Restart: a card proposed, the worker process gone (no token in hand), 10 minutes pass → cleared; pace record untouched; the enrolment sends on the next loop.
+15. `send_next` with the self-approve raising a non-`ActionRefused` exception: card dismissed, this attempt's token released, exception re-raised; with a returned `failed` or `executing`: card left as is.
+16. Switching automatic sending off (business-wide and per campaign): proposed automatic cards are dismissed straight away; the next run raises owner cards within today's room; no card's payload changes.
+
+A2, limits
+17. `today()` oracle (admit until refused; `left` equals the number admitted; the refusal names `binding`) for: warm-up 5 and 10; boost 30; owner inbox limit 3; campaign 5 binding; brand limit 8 shared by two inboxes; two campaigns on one inbox (one at 2, the other unlimited: the inbox still gives its full limit); one `reserved` and one `unknown` event already today; an open card (does not reduce `left`); provider ceiling; monthly allowance.
+18. `state` for: paused, check not run (before 07:00), check failed, weekend, after 17:00, not registered, done for today; `left` never negative.
+19. Campaign cap PUT: owner raises 5 → 20 → admissions follow the inbox; nothing else on the campaign changes (status, version, sequence, first-batch review, grants, open cards); lowering 20 → 3 binds at 3.
+20. Campaign cap PUT refused: staff, admin, former owner (403); another business's campaign (404); 0, 21, "20", 20.5, null, missing body (422).
+21. Lock: an admission paused holding the business row lock → the PUT is blocked by it → after commit the next admission sees the new cap.
+
+A3/A4, counts and today
+22. The D2 cases in A3 (accepted vs claim date, UK midnight, DST, first email before the period, imported, failed, unknown, bespoke reply, brand filter, another business).
+23. Aria home, Outreach Today, Results and Aria's tool give the same numbers for the same period.
+24. Coming up: order equals `send_next`'s actual order; no suppressed, opted-out, open-card or other-business prospect; names absent from the list, present on detail.
+25. Timeline lines each match a stored row; another business's research or sends never appear.
+
+Part B, vitest (`cd frontend && npx --no-install vitest run`, part of `./check.sh`):
+- `ApprovalCard` renders Approve only when `can_approve`; each non-owner kind shows its line and no button.
+- Owner screens render no UUID (`/[0-9a-f]{8}-[0-9a-f]{4}-/`) or ISO timestamp (`/\d{4}-\d\d-\d\dT/`) outside "Technical details", for Home, Prospects, Emails, Replies, Opt-outs, Settings and Campaign settings with fixture data.
+- Header copy follows the mode; the Today strip shows each `state`'s words, never "done" for paused or unchecked; Settings sections collapsed by default.
+- Phone width: there is no Playwright in this repo, and adding it is out of scope. B6 is checked by the builder's look-only Chrome walkthrough at 375 px and 1280 px of every Outreach screen (screenshots kept locally, listed in Completion evidence).
 
 ## Out of scope
 
@@ -137,8 +202,23 @@ Part B, Playwright: Outreach Home, Emails and Settings at 375 px have no horizon
 
 ## Verification
 
-`./check.sh full` green; Part A tests fail first only because the behaviour is missing (Codex checks), then pass. Mike's click-through after merge: MSC → Outreach → Home shows today; Settings → Daily limits → campaign "Let the warm-up decide"; no Approve button on any automatic card; Aria home and Outreach agree on this week's count.
+`./check.sh full` (pytest, ruff, tsc, vitest, deploy traps); `.venv/bin/python -m pytest backend/tests/test_out30_*.py -v`; the 375/1280 px walkthrough above. `./check.sh full` green; Part A tests fail first only because the behaviour is missing (Codex checks), then pass. Mike's click-through after merge: MSC → Outreach → Home shows today; Settings → Daily limits → campaign "Let the warm-up decide"; no Approve button on any automatic card; Aria home and Outreach agree on this week's count.
 
 ## Status
 
-- Packet drafted 11 Dec 2026 (Claude). Next: Codex packet review → Mike's decisions D1–D4 → tests.
+- Packet drafted 11 Dec 2026 (Claude).
+- Codex packet review 1: CHANGES REQUESTED (`audits/OUT-30-CODEX-PACKET-REVIEW-1.md`); answered in this revision (table below).
+- Next: Codex packet review 2 → Mike's decisions D1–D4 → tests.
+
+### Codex packet review 1: where each finding is answered
+
+| Finding | Answer |
+|---|---|
+| 1 P1 campaign PATCH rejects null; edit pauses and bumps version | A2: a dedicated cap-only PUT modelled on `mailbox_cap`; "let the inbox decide" stores 20 (no null, no migration); nothing else on the campaign changes; tests 19–21 |
+| 2 P1 cleanup transaction and outcome matrix | A1 clearing: conditional dismiss only, no pace/usage/job/enrolment changes, no second lock; any exception in `send_next`; executing/failed untouched; tests 6–16 |
+| 3 P1 invalid payloads aren't automatic work | A1 kinds table: `automatic`, `automatic_stopped`, `invalid`, each with its own words and message; presence vs truthiness stated; all cleared, none converted; tests 1–3, 7 |
+| 4 P2 limits model | brand and business cap are one setting (F1, D1); `today()` defined from admission's own helpers with an admit-until-refused oracle and shared-capacity cases; `state` separate from `left`; no 30/40 fields; tests 17–18 |
+| 5 P2 counts, queue and timeline grounding | D2 defines sent/contacted/periods and excludes bespoke replies; A3, A4 sources named and tenant-scoped; no estimated clock times; tests 22–25 |
+| Approve surfaces | F4 corrected; `ApprovalCard` (Home, campaign settings, chat, voice) and the single-card re-read; `list_aria_actions` wording |
+| Diagnostic SQL | by business id, last 14 days of all statuses, raw `automation`/`raised_by`/`authority_snapshot` values, `expires_at` |
+| Packet fields, commands | Outcome, dependencies, affected systems, non-goals, budget, repair cycles, commands added; no Playwright in the repo, so B6 is a recorded walkthrough |
