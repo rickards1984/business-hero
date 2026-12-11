@@ -296,3 +296,9 @@ Part B, vitest (`cd frontend/client && npx --no-install vitest run`, part of `./
 No new blockers (`audits/OUT-30-CODEX-TEST-REVIEW-3.md`). Its one note on test 8 (a date-only comparison) is tightened to a real time comparison. Next: Mike's yes on the failing tests → implementation (Sonnet) → Codex code review.
 
 - **Mike, 11 Dec 2026: yes to the failing tests** ("Yes, build it"). Implementation (Sonnet) next, then Codex code review.
+
+### Codex code reviews
+
+- Review 1: CHANGES REQUESTED, 7 findings (`audits/OUT-30-CODEX-CODE-REVIEW-1.md`), answered with regression tests 3f14920 and fix 12835af.
+- Review 2: 6/7 resolved; withholding of opened details (`-2.md`), answered with tests 07f040d and fix de43e5c.
+- **Review 3: APPROVED** (`-3.md`, 11 Dec 2026). Notes: the intermittent Postgres failure is a shared-fixture collision when suites run concurrently (run them serially); the vitest header test is load-sensitive at the 5 s default (Mike to decide on a longer timeout). Outstanding before merge: the 375/1280 px walkthrough on a preview deploy (B6).
