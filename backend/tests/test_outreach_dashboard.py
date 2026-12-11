@@ -214,12 +214,12 @@ def test_with_nobody_contacted_rates_are_unavailable_not_zero(h):
 def test_emails_sent_counts_accepted_live_sends_in_the_period(h):
     who = person(h)
     sent(h, who, days_ago=1)
-    sent(h, who, days_ago=2, kind="bespoke")          # a reply to them counts as an email sent
+    sent(h, who, days_ago=2, kind="bespoke")          # OUT-30 D2 (Mike, 11 Dec 2026): replies are counted apart
     sent(h, who, days_ago=3, state="unknown")
     sent(h, who, days_ago=3, origin="import", state="imported")
     sent(h, who, days_ago=10)
-    assert board(h)["results"]["emails_sent"] == 2
-    assert board(h, period="all")["results"]["emails_sent"] == 3
+    assert board(h)["results"]["emails_sent"] == 1
+    assert board(h, period="all")["results"]["emails_sent"] == 2
 
 
 def test_objections_bounces_meetings_and_wins_are_counted_by_their_own_date(h):
